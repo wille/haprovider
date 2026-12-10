@@ -68,6 +68,14 @@ type Provider struct {
 	// The latest client version observed for the provider
 	clientVersion string
 
+	// checkRequested holds a request for a healthcheck (see RequestFailed).
+	// Created on first use. Guarded by m.
+	checkRequested chan struct{}
+
+	// lastWsFailure is when a WebSocket connection to the provider last failed
+	// to open.
+	lastWsFailure time.Time
+
 	m sync.Mutex
 
 	versionsSeen map[string]time.Time
@@ -102,6 +110,8 @@ func (p *Provider) GetNextCheckTime() time.Time {
 	return p.RateLimitedUntil
 }
 
+// MarkUnhealthy takes the provider offline after a failed healthcheck. Only
+// healthchecks do: a request that fails calls RequestFailed instead.
 func (p *Provider) MarkUnhealthy(err error) {
 	p.m.Lock()
 	defer p.m.Unlock()
@@ -133,6 +143,58 @@ func (p *Provider) MarkUnhealthy(err error) {
 	// Read p.attempt directly: we already hold p.m, and GetCurrentConnectionAttempts
 	// would try to lock it again (deadlock).
 	p.Logger().Info("provider lost", "error", err, "attempt", p.attempt)
+}
+
+// RequestFailed reports that the provider failed a request. That doesn't take
+// it offline: the request may be what's wrong, and one client could otherwise
+// take the provider away from all the others. It has the provider's healthcheck
+// run now instead of at the next interval, which takes it offline if it really
+// is down.
+func (p *Provider) RequestFailed(err error) {
+	// Already offline: a request that was in flight when it went. The
+	// healthcheck is on it.
+	if !p.IsOnline() {
+		return
+	}
+
+	p.Logger().Warn("provider failed a request", "error", err)
+
+	select {
+	case p.checks() <- struct{}{}:
+	default: // one is already on its way
+	}
+}
+
+// CheckRequested returns a channel that receives when a failed request wants
+// the provider's healthcheck run now (see RequestFailed).
+func (p *Provider) CheckRequested() <-chan struct{} {
+	return p.checks()
+}
+
+func (p *Provider) checks() chan struct{} {
+	p.m.Lock()
+	defer p.m.Unlock()
+	if p.checkRequested == nil {
+		p.checkRequested = make(chan struct{}, 1)
+	}
+	return p.checkRequested
+}
+
+// WsFailed reports that a WebSocket connection to the provider failed to open.
+func (p *Provider) WsFailed(err error) {
+	p.m.Lock()
+	p.lastWsFailure = time.Now()
+	p.m.Unlock()
+
+	p.RequestFailed(err)
+}
+
+// LastWsFailure returns when a WebSocket connection to the provider last failed
+// to open, or the zero time if none has.
+func (p *Provider) LastWsFailure() time.Time {
+	p.m.Lock()
+	defer p.m.Unlock()
+	return p.lastWsFailure
 }
 
 // MarkHealthy marks the provider online. took is how long the successful
@@ -198,7 +260,9 @@ func (p *Provider) SupportsMethod(method string) bool {
 	return false
 }
 
-// HandleTooManyRequests handles a 429 response and stops using the provider until it's ready again.
+// HandleTooManyRequests returns the rate limit error for a 429 response, with
+// how long the provider wants us to back off. A healthcheck that fails with it
+// takes the provider offline for that long (see MarkUnhealthy).
 func (p *Provider) HandleTooManyRequests(req *http.Response) error {
 	var retryAfter time.Duration
 	receivedDuration := false
@@ -217,10 +281,6 @@ func (p *Provider) HandleTooManyRequests(req *http.Response) error {
 		// which contains no details on how long we're actually rate limited for.
 		retryAfter = DefaultRateLimitBackoff
 	}
-
-	p.m.Lock()
-	p.RateLimitedUntil = time.Now().Add(retryAfter)
-	p.m.Unlock()
 
 	// Return a typed rate-limit error so callers (e.g. httpx.SendRPCBatchRequest)
 	// can tell a backoff apart from other upstream failures.

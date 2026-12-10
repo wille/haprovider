@@ -125,3 +125,30 @@ func TestIncomingWebsocketHandler_ProviderUnhealthyNoAlternative(t *testing.T) {
 	sendRPC(t, c, "1", "eth_blockNumber")
 	assert.Equal(t, "0x10", resultString(t, readRPC(t, c)), "the connection is still open")
 }
+
+// TestReturnToPrimary: clients go back to the primary provider once it has been
+// online, and taken every WebSocket connection, for a while. One whose
+// WebSocket is down but that passes its healthchecks must not get them back
+// only to fail them again, over and over.
+func TestReturnToPrimary(t *testing.T) {
+	threshold := PrimaryProviderAliveThreshold
+	t.Cleanup(func() { PrimaryProviderAliveThreshold = threshold })
+	PrimaryProviderAliveThreshold = 50 * time.Millisecond
+
+	primary := &core.Provider{Name: "primary", Ws: "ws://primary"}
+	second := &core.Provider{Name: "second", Ws: "ws://second"}
+	wsEndpoint(t, primary, second)
+
+	assert.False(t, returnToPrimary(primary, second), "primary just came online")
+	time.Sleep(60 * time.Millisecond)
+	assert.True(t, returnToPrimary(primary, second))
+	assert.False(t, returnToPrimary(primary, primary), "already there")
+
+	primary.WsFailed(errors.New("bad handshake"))
+	assert.False(t, returnToPrimary(primary, second), "primary just failed a connection")
+	time.Sleep(60 * time.Millisecond)
+	assert.True(t, returnToPrimary(primary, second))
+
+	primary.Ws = ""
+	assert.False(t, returnToPrimary(primary, second), "primary has no WebSocket")
+}

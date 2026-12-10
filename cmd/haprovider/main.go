@@ -250,10 +250,7 @@ func main() {
 
 	for _, endpoint := range config.Endpoints {
 		for _, provider := range endpoint.Providers {
-			go func() {
-				time.Sleep(parsedHealthcheckInterval)
-				healthcheck.Worker(provider, parsedHealthcheckInterval)
-			}()
+			go healthcheck.Worker(provider, parsedHealthcheckInterval)
 		}
 	}
 

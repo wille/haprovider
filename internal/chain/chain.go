@@ -38,7 +38,10 @@ type Chain interface {
 	// ValidateConfig validates the endpoint configuration for this chain
 	ValidateConfig(e *core.Endpoint) error
 
-	// ParseErrorResponse parses the error response from the provider and returns an error if the error should set the provider as unhealthy.
+	// HandleError classifies a provider's error response. It returns nil for one
+	// to give the client (the request is what's wrong), a MethodNotSupportedError
+	// or ErrorTryNextProvider for one another provider may not give, and any other
+	// error when the provider may be down.
 	HandleError(code int, message string) error
 
 	// Coalesceable reports whether identical concurrent calls to this method may
