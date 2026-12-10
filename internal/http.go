@@ -86,10 +86,10 @@ func IncomingHttpRpcHandler(ctx context.Context, endpoint *core.Endpoint, w http
 	// their own request (see chain.Coalesceable).
 	c := chain.New(endpoint.Kind)
 
-	// Reject requests to methods the chain doesn't allow clients to call (e.g.
-	// Bitcoin wallet/mining/control commands). A request containing any disallowed
-	// method is rejected in full.
-	if rejected := chain.RejectDisallowed(c, req); rejected != nil {
+	// Reject requests to methods the endpoint (allowed_methods) or the chain (e.g.
+	// Bitcoin wallet/mining/control commands) doesn't allow clients to call. A
+	// request containing any disallowed method is rejected in full.
+	if rejected := chain.RejectDisallowed(endpoint, c, req); rejected != nil {
 		log.Warn("method not allowed", "methods", requestMethods(req))
 		writeMethodNotAllowed(w, req, rejected, log)
 		return
@@ -591,7 +591,7 @@ func IncomingHTTPAPIHandler(ctx context.Context, endpoint *core.Endpoint, path s
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !allowedHTTPAPIPath(path) {
+	if !allowedHTTPAPIPath(path) || !endpoint.AllowsMethod(path) {
 		log.Warn("http api path not allowed")
 		http.Error(w, "not found", http.StatusNotFound)
 		return

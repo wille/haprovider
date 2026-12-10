@@ -374,10 +374,11 @@ func (proxy *WebSocketProxy) pumpClient(client *Client) {
 			// Reset the bad request counter
 			proxy.badRequests = 0
 
-			// Enforce the chain's method allowlist (e.g. Bitcoin wallet/control
-			// commands), exactly as the HTTP path does. A batch containing any
-			// disallowed method is rejected in full, without reaching the provider.
-			if rejected := chain.RejectDisallowed(proxy.chain, req); rejected != nil {
+			// Enforce the endpoint's (allowed_methods) and the chain's (e.g. Bitcoin
+			// wallet/control commands) method allowlists, exactly as the HTTP path
+			// does. A batch containing any disallowed method is rejected in full,
+			// without reaching the provider.
+			if rejected := chain.RejectDisallowed(proxy.endpoint, proxy.chain, req); rejected != nil {
 				for i, res := range rejected {
 					proxy.log.Warn("method not allowed", "rpc_id", req.Requests[i].GetID(), "method", req.Requests[i].Method)
 					proxy.writeResponse(res)

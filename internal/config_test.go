@@ -298,3 +298,33 @@ endpoints:
 		t.Errorf("polygon retry delay = %s, want the 1s default", got)
 	}
 }
+
+func TestLoadConfig_AllowedMethods(t *testing.T) {
+	const providers = "    providers:\n      - http: https://example.com\n"
+
+	// One list shared between endpoints with a YAML anchor.
+	config, err := loadConfig(t, "endpoints:\n"+
+		"  eth:\n    chainId: \"1\"\n    allowed_methods: &evm\n      - eth_call\n      - eth_getBalance\n"+providers+
+		"  base:\n    chainId: \"8453\"\n    allowed_methods: *evm\n"+providers+
+		"  bsc:\n    chainId: \"56\"\n"+providers)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	for name, want := range map[string]bool{"eth": false, "base": false, "bsc": true} {
+		ep := config.Endpoints[name]
+		if !ep.AllowsMethod("eth_call") {
+			t.Errorf("%s: eth_call isn't allowed", name)
+		}
+		if got := ep.AllowsMethod("txpool_content"); got != want {
+			t.Errorf("%s: txpool_content allowed = %v, want %v", name, got, want)
+		}
+	}
+
+	// A list with nothing in it would otherwise allow everything.
+	for _, list := range []string{"allowed_methods:", "allowed_methods: []", "allowed_methods:\n    #  - eth_call"} {
+		_, err := loadConfig(t, "endpoints:\n  eth:\n    chainId: \"1\"\n    "+list+"\n"+providers)
+		if err == nil || !strings.Contains(err.Error(), "endpoint eth: allowed_methods is empty") {
+			t.Errorf("%q: LoadConfig error = %v, want allowed_methods is empty", list, err)
+		}
+	}
+}

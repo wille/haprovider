@@ -502,3 +502,26 @@ func TestIncomingWebsocketHandler_BTCMethodFilter(t *testing.T) {
 	assert.Equal(t, "4", res.GetID())
 	assert.False(t, res.IsError(), "allowed method must reach the provider")
 }
+
+// TestIncomingWebsocketHandler_AllowedMethods: the endpoint's allowed_methods
+// are enforced on WebSocket too, for subscriptions as well.
+func TestIncomingWebsocketHandler_AllowedMethods(t *testing.T) {
+	p := wsProvider(t, "p", map[string]any{"eth_call": "0x1", "eth_subscribe": "0x2", "txpool_content": "0x3"}, http.StatusSwitchingProtocols)
+	ep := &core.Endpoint{Name: "eth", ChainID: "1", Kind: core.KindEth, Providers: []*core.Provider{p}, AllowedMethods: []string{"eth_call"}}
+	p.Endpoint = ep
+	p.MarkHealthy(0)
+
+	c, _ := dial(t, proxyURL(t, ep))
+
+	for _, method := range []string{"txpool_content", "eth_subscribe"} {
+		sendRPC(t, c, method, method)
+		code, err := readRPC(t, c).GetError()
+		assert.Equal(t, rpc.CodeResourceUnavailable, code)
+		assert.ErrorContains(t, err, "method not allowed: "+method)
+	}
+
+	sendRPC(t, c, "1", "eth_call")
+	res := readRPC(t, c)
+	assert.Equal(t, "1", res.GetID())
+	assert.False(t, res.IsError(), "allowed method must reach the provider")
+}
