@@ -3,6 +3,7 @@ package healthcheck
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"time"
 
@@ -41,7 +42,19 @@ const minProvidersForMedian = 3
 const minAheadTolerance = 3
 
 // Run the healthcheck for a provider, dispatching on the endpoint Kind.
-func Run(ctx context.Context, p *core.Provider) error {
+//
+// A panic fails the healthcheck: it runs on a goroutine of its own, where
+// nothing else recovers one, so whatever a provider answered would otherwise
+// take down the whole process.
+func Run(ctx context.Context, p *core.Provider) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.Logger().Error("panic in healthcheck", "panic", r, "stack", string(debug.Stack()))
+			p.StopReporting()
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+
 	c := chain.New(p.Endpoint.Kind)
 	if c == nil {
 		return fmt.Errorf("unknown endpoint kind: %s", p.Endpoint.Kind)

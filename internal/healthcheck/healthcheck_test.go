@@ -432,3 +432,27 @@ func TestRun_Redirect(t *testing.T) {
 		assert.Contains(t, err.Error(), "redirect")
 	}
 }
+
+// TestRun_NullBatchEntry: a provider answering the healthcheck with nulls fails
+// it.
+func TestRun_NullBatchEntry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[null]`))
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, kind := range []core.Kind{core.KindEth, core.KindSolana, core.KindTron, core.KindBTC} {
+		ep := &core.Endpoint{Name: "test", Kind: kind}
+		p := &core.Provider{Name: "p", Http: srv.URL, Endpoint: ep}
+		assert.ErrorContains(t, Run(context.Background(), p), "null entry", string(kind))
+	}
+}
+
+// TestRun_Panic: a panic during a healthcheck fails it instead of taking down
+// the process.
+func TestRun_Panic(t *testing.T) {
+	p := ethProvider(t, healthyEthMethods())
+
+	var nilCtx context.Context // context.WithTimeout panics on it
+	assert.ErrorContains(t, Run(nilCtx, p), "panic")
+}
