@@ -53,6 +53,20 @@ func LoadConfig(configFile string) *Config {
 		panic(fmt.Errorf("invalid config: %w", err))
 	}
 
+	// An allowed_methods with nothing in it (e.g. every entry commented out)
+	// loads the same as one left out, which allows every method.
+	var raw struct {
+		Endpoints map[string]map[string]any `yaml:"endpoints"`
+	}
+	if err := yaml.Unmarshal([]byte(configFromEnv), &raw); err != nil {
+		panic(fmt.Errorf("invalid config: %w", err))
+	}
+	for name, endpoint := range raw.Endpoints {
+		if _, ok := endpoint["allowed_methods"]; ok && len(config.Endpoints[name].AllowedMethods) == 0 {
+			panic(fmt.Errorf("endpoint %s: allowed_methods is empty: list at least one method, or remove it to allow all", name))
+		}
+	}
+
 	// Expand env references in the global keys (e.g. "${HA_KEY}").
 	for i, k := range config.Keys {
 		config.Keys[i] = os.ExpandEnv(k)

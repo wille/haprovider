@@ -45,6 +45,9 @@ endpoints:
     # Cap upstream response size in bytes (default 100MB, 0 = unlimited). Raise it
     # if you query very large responses (wide eth_getLogs ranges, traces).
     #max_response_size: 104857600
+    # Only let clients call these methods (default: all). Recommended for an
+    # endpoint reachable from the internet.
+    #allowed_methods: [eth_call, eth_getBalance, eth_blockNumber, eth_chainId]
     # Keys accepted only for this endpoint, in addition to the global keys above.
     #keys:
     #  - ${ETH_SERVICE_KEY}

@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -49,6 +50,11 @@ type Endpoint struct {
 	// Keys are the inbound bearer tokens accepted for this endpoint (in addition
 	// to any global keys). Env references are expanded at config load.
 	Keys []string `yaml:"keys,omitempty"`
+
+	// AllowedMethods are the only methods clients may call on this endpoint, over
+	// HTTP and WebSocket. On TRON, HTTP API paths (e.g. wallet/getnowblock) must
+	// be listed too. Unset allows every method the chain does.
+	AllowedMethods []string `yaml:"allowed_methods,omitempty"`
 
 	// authKeys is the effective set of accepted tokens (endpoint Keys + global
 	// keys), populated by InitAuth at config load.
@@ -144,6 +150,12 @@ func (e *Endpoint) GetMaxResponseSize() int64 {
 		return *e.MaxResponseSize
 	}
 	return DefaultMaxResponseSize
+}
+
+// AllowsMethod reports whether the endpoint's allowed_methods lets clients call
+// method. The chain may still reject it (see chain.RejectDisallowed).
+func (e *Endpoint) AllowsMethod(method string) bool {
+	return e.AllowedMethods == nil || slices.Contains(e.AllowedMethods, method)
 }
 
 // InitAuth sets the effective set of accepted inbound tokens for this endpoint:

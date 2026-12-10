@@ -78,3 +78,82 @@ func TestBTCMethodFilter_BatchRejected(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "method not allowed")
 	assert.Equal(t, int64(0), hits.Load(), "a batch with a disallowed method must not reach the upstream")
 }
+
+// TestAllowedMethods: with allowed_methods, only the methods listed reach a
+// provider. A batch with any other method is rejected in full.
+func TestAllowedMethods(t *testing.T) {
+	ep, hits := btcEndpoint(t)
+	ep.Kind = core.KindEth
+	ep.AllowedMethods = []string{"eth_call", "eth_getBalance"}
+
+	for _, tc := range []struct {
+		name, body string
+		allowed    bool
+	}{
+		{"listed", `{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":[]}`, true},
+		{"not listed", `{"jsonrpc":"2.0","id":1,"method":"txpool_content","params":[]}`, false},
+		{"another case", `{"jsonrpc":"2.0","id":1,"method":"ETH_CALL","params":[]}`, false},
+		{"no method", `{"jsonrpc":"2.0","id":1,"params":[]}`, false},
+		{"batch", `[{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_getBalance","params":[]}]`, true},
+		{"batch with one not listed", `[{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[]},{"jsonrpc":"2.0","id":2,"method":"debug_traceCall","params":[]}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hits.Store(0)
+			w := doRPC(ep, tc.body)
+
+			assert.Equal(t, http.StatusOK, w.Code)
+			if tc.allowed {
+				assert.Contains(t, w.Body.String(), "0xok")
+				assert.Equal(t, int64(1), hits.Load(), "allowed methods should be forwarded")
+			} else {
+				assert.Contains(t, w.Body.String(), "method not allowed")
+				assert.Equal(t, int64(0), hits.Load(), "a disallowed method must not reach the upstream")
+			}
+		})
+	}
+}
+
+// TestAllowedMethods_Unset: without allowed_methods every method is forwarded.
+func TestAllowedMethods_Unset(t *testing.T) {
+	ep, hits := btcEndpoint(t)
+	ep.Kind = core.KindEth
+
+	w := doRPC(ep, `{"jsonrpc":"2.0","id":1,"method":"debug_traceCall","params":[]}`)
+
+	assert.Contains(t, w.Body.String(), "0xok")
+	assert.Equal(t, int64(1), hits.Load())
+}
+
+// TestAllowedMethods_ChainFilter: allowed_methods narrows the chain's own
+// allowlist and can't widen it.
+func TestAllowedMethods_ChainFilter(t *testing.T) {
+	ep, hits := btcEndpoint(t)
+	ep.AllowedMethods = []string{"getblock", "getwalletinfo"}
+
+	for _, method := range []string{"getwalletinfo", "getblockcount"} {
+		w := doRPC(ep, `{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":[]}`)
+		assert.Contains(t, w.Body.String(), "method not allowed: "+method)
+	}
+	assert.Equal(t, int64(0), hits.Load())
+
+	w := doRPC(ep, `{"jsonrpc":"2.0","id":1,"method":"getblock","params":["0xhash"]}`)
+	assert.Contains(t, w.Body.String(), "0xok")
+}
+
+// TestAllowedMethods_HTTPAPI: allowed_methods covers TRON's HTTP API too, by
+// path, so it can't be used to get around the list.
+func TestAllowedMethods_HTTPAPI(t *testing.T) {
+	var hits atomic.Int64
+	ep, _ := tronAPIEndpoint(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	ep.AllowedMethods = []string{"eth_call", "wallet/getnowblock"}
+
+	assert.Equal(t, http.StatusNotFound, doAPI(ep, http.MethodPost, "/tron/wallet/listnodes").Code)
+	assert.Equal(t, http.StatusNotFound, doAPI(ep, http.MethodPost, "/tron/eth_call").Code)
+	assert.Equal(t, int64(0), hits.Load())
+
+	assert.Equal(t, http.StatusOK, doAPI(ep, http.MethodPost, "/tron/wallet/getnowblock").Code)
+	assert.Equal(t, int64(1), hits.Load())
+}

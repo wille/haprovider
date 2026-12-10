@@ -89,20 +89,21 @@ func New(kind core.Kind) Chain {
 	}
 }
 
-// RejectDisallowed checks req against c's method allowlist. If every method is
+// RejectDisallowed checks req against the endpoint's allowed_methods and c's
+// own method allowlist, which must both allow a method. If every method is
 // allowed it returns nil. Otherwise the whole request is rejected and it
 // returns one JSON-RPC error response per sub-request, in order: the offending
 // method(s) report "method not allowed", and any other members of the same
 // batch report that the batch was rejected. Used by both the HTTP and the
-// WebSocket path so the allowlist is enforced the same way on each.
-func RejectDisallowed(c Chain, req *rpc.BatchRequest) []*rpc.Response {
-	if c == nil {
-		return nil
+// WebSocket path so the allowlists are enforced the same way on each.
+func RejectDisallowed(endpoint *core.Endpoint, c Chain, req *rpc.BatchRequest) []*rpc.Response {
+	allow := func(method string) bool {
+		return endpoint.AllowsMethod(method) && (c == nil || c.AllowMethod(method))
 	}
 
 	allowed := true
 	for _, sub := range req.Requests {
-		if !c.AllowMethod(sub.Method) {
+		if !allow(sub.Method) {
 			allowed = false
 			break
 		}
@@ -114,7 +115,7 @@ func RejectDisallowed(c Chain, req *rpc.BatchRequest) []*rpc.Response {
 	responses := make([]*rpc.Response, len(req.Requests))
 	for i, sub := range req.Requests {
 		msg := "method not allowed: " + sub.Method
-		if c.AllowMethod(sub.Method) {
+		if allow(sub.Method) {
 			msg = "request rejected: batch contains a method that is not allowed"
 		}
 		responses[i] = &rpc.Response{Version: "2.0", ID: sub.ID, Error: rpc.NewError(rpc.CodeResourceUnavailable, msg)}
