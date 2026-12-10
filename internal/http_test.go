@@ -337,9 +337,21 @@ func TestMethodNotSupported_Status501(t *testing.T) {
 	assert.False(t, a.SupportsMethod("eth_getLogs"))
 }
 
-// TestPaymentRequired_Backoff: an HTTP 402 (quota exhausted) backs the provider
-// off with a rate-limit window and fails over, rather than failing hard.
-func TestPaymentRequired_Backoff(t *testing.T) {
+// failedRequest asserts that p failed a request: it's still online, since only
+// a healthcheck takes a provider offline, and its healthcheck is to run now.
+func failedRequest(t *testing.T, p *core.Provider) {
+	t.Helper()
+	assert.True(t, p.IsOnline(), "only a healthcheck takes a provider offline")
+	assert.True(t, p.GetNextCheckTime().IsZero(), "nothing may put off the healthcheck")
+	select {
+	case <-p.CheckRequested():
+	default:
+		t.Errorf("no healthcheck of %s requested", p.Name)
+	}
+}
+
+// TestPaymentRequired_FailsOver: an HTTP 402 (quota exhausted) fails over.
+func TestPaymentRequired_FailsOver(t *testing.T) {
 	srvA := rawStatusProvider(t, http.StatusPaymentRequired, "quota exceeded")
 	srvB := rpctest.NewServer(map[string]any{"eth_getLogs": []any{"0xlog"}}, nil)
 	t.Cleanup(srvB.Close)
@@ -355,13 +367,12 @@ func TestPaymentRequired_Backoff(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "b", w.Header().Get("X-Provider"))
-	assert.False(t, a.IsOnline(), "402 should take the provider offline")
-	assert.False(t, a.RateLimitedUntil.IsZero(), "402 should set a backoff window")
+	failedRequest(t, a)
 }
 
 // TestIncomingHttpRpcHandler_RPCRateLimit: a 200 response carrying an in-band
-// -32005 rate-limit error marks the provider offline + rate-limited and fails
-// over. With only one provider, that leaves none available (503).
+// -32005 rate-limit error fails over. With only one provider, that leaves none
+// available (503).
 func TestIncomingHttpRpcHandler_RPCRateLimit(t *testing.T) {
 	endpoint, p := handlerEndpoint(t, map[string]any{
 		"eth_blockNumber": rpctest.RPCError{Code: -32005, Message: "rate limit exceeded"},
@@ -371,12 +382,11 @@ func TestIncomingHttpRpcHandler_RPCRateLimit(t *testing.T) {
 
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	assert.Contains(t, w.Body.String(), "no providers available")
-	assert.False(t, p.IsOnline(), "provider should be marked offline on a rate-limit error")
-	assert.False(t, p.RateLimitedUntil.IsZero(), "a rate-limit window should be set")
+	failedRequest(t, p)
 }
 
-// TestIncomingHttpRpcHandler_InternalError: an in-band -32603 marks the provider
-// offline (no rate-limit window) and fails over → 503 with a single provider.
+// TestIncomingHttpRpcHandler_InternalError: an in-band -32603 fails over → 503
+// with a single provider.
 func TestIncomingHttpRpcHandler_InternalError(t *testing.T) {
 	endpoint, p := handlerEndpoint(t, map[string]any{
 		"eth_blockNumber": rpctest.RPCError{Code: -32603, Message: "boom"},
@@ -385,8 +395,24 @@ func TestIncomingHttpRpcHandler_InternalError(t *testing.T) {
 	w := doRPC(endpoint, blockNumberReq)
 
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
-	assert.False(t, p.IsOnline(), "provider should be marked offline on an internal error")
-	assert.True(t, p.RateLimitedUntil.IsZero(), "internal error must not set a rate-limit window")
+	failedRequest(t, p)
+}
+
+// TestFailedRequest_OthersUnaffected: a request every provider fails (here one
+// that crashes their handler for it) doesn't take them away from anyone else.
+func TestFailedRequest_OthersUnaffected(t *testing.T) {
+	endpoint, p := handlerEndpoint(t, map[string]any{
+		"eth_blockNumber": "0x10",
+		"txpool_status":   rpctest.RPCError{Code: -32603, Message: "method handler crashed"},
+	})
+
+	w := doRPC(endpoint, `{"jsonrpc":"2.0","id":1,"method":"txpool_status","params":[]}`)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	failedRequest(t, p)
+
+	w = doRPC(endpoint, blockNumberReq)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), "0x10")
 }
 
 // TestIncomingHttpRpcHandler_Success: happy path forwards the result and sets
@@ -501,7 +527,7 @@ func TestResponseSizeMismatch_FailsOver(t *testing.T) {
 
 			assert.Equal(t, http.StatusOK, w.Code)
 			assert.Equal(t, "b", w.Header().Get("X-Provider"))
-			assert.False(t, a.IsOnline(), "a returned a malformed response and should be marked unhealthy")
+			failedRequest(t, a)
 			assert.True(t, b.IsOnline())
 		})
 	}
@@ -624,8 +650,7 @@ func TestHTTPAPI_Restricted(t *testing.T) {
 	}
 }
 
-// TestHTTPAPI_ServerErrorFailsOver: a 5xx marks the provider unhealthy and
-// fails over; when every provider fails, the client gets the last upstream
+// TestHTTPAPI_ServerErrorFailsOver: a 5xx fails over; when every provider fails, the client gets the last upstream
 // error rather than a generic 503.
 func TestHTTPAPI_ServerErrorFailsOver(t *testing.T) {
 	broken := func(w http.ResponseWriter, r *http.Request) {
@@ -638,7 +663,7 @@ func TestHTTPAPI_ServerErrorFailsOver(t *testing.T) {
 	w := doAPI(endpoint, http.MethodPost, "/tron/wallet/getnowblock")
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "b", w.Header().Get("X-Provider"))
-	assert.False(t, ps[0].IsOnline(), "a returned 500 and should be marked unhealthy")
+	failedRequest(t, ps[0])
 
 	endpoint, _ = tronAPIEndpoint(t, broken, broken)
 	w = doAPI(endpoint, http.MethodPost, "/tron/wallet/getnowblock")
@@ -646,9 +671,9 @@ func TestHTTPAPI_ServerErrorFailsOver(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "boom")
 }
 
-// TestHTTPAPI_PaymentRequiredBacksOff: a 402 (quota exhausted) is a rate limit,
-// as on the JSON-RPC path: the provider backs off and the request fails over.
-func TestHTTPAPI_PaymentRequiredBacksOff(t *testing.T) {
+// TestHTTPAPI_PaymentRequiredFailsOver: a 402 (quota exhausted) is a rate limit,
+// as on the JSON-RPC path: the request fails over.
+func TestHTTPAPI_PaymentRequiredFailsOver(t *testing.T) {
 	endpoint, ps := tronAPIEndpoint(t,
 		func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusPaymentRequired) },
 		func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{}`)) },
@@ -658,13 +683,11 @@ func TestHTTPAPI_PaymentRequiredBacksOff(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "b", w.Header().Get("X-Provider"))
-	assert.False(t, ps[0].IsOnline())
-	assert.False(t, ps[0].GetNextCheckTime().IsZero(), "a should be backed off until its rate limit passes")
+	failedRequest(t, ps[0])
 }
 
 // TestRedirect_FailsOver: a provider that redirects is a failing provider: the
-// request fails over to the next one, the redirecting provider is marked
-// unhealthy, and the host it redirects to is never contacted.
+// request fails over to the next one, and the host it redirects to is never contacted.
 func TestRedirect_FailsOver(t *testing.T) {
 	var hits atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -693,7 +716,7 @@ func TestRedirect_FailsOver(t *testing.T) {
 		assert.JSONEq(t, `"0x10"`, string(res.Result))
 	}
 	assert.Equal(t, "b", w.Header().Get("X-Provider"))
-	assert.False(t, a.IsOnline(), "the redirecting provider is marked unhealthy")
+	failedRequest(t, a)
 	assert.Zero(t, hits.Load(), "the redirect target is never contacted")
 }
 
@@ -714,12 +737,11 @@ func TestHTTPAPI_RedirectFailsOver(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.JSONEq(t, `{"ok":true}`, w.Body.String())
 	assert.Equal(t, "b", w.Header().Get("X-Provider"))
-	assert.False(t, providers[0].IsOnline())
+	failedRequest(t, providers[0])
 }
 
 // TestResponseIDMismatch_FailsOver: an answer with an id the client didn't
-// send is someone else's answer. The request fails over and the provider that
-// crossed wires is marked unhealthy.
+// send is someone else's answer. The request fails over.
 func TestResponseIDMismatch_FailsOver(t *testing.T) {
 	endpoint, a, b := rawThenMockEndpoint(t,
 		`{"jsonrpc":"2.0","id":999,"result":"0xdead"}`,
@@ -733,7 +755,7 @@ func TestResponseIDMismatch_FailsOver(t *testing.T) {
 		assert.JSONEq(t, `"0x41"`, string(res.Result))
 	}
 	assert.Equal(t, "b", w.Header().Get("X-Provider"))
-	assert.False(t, a.IsOnline(), "the provider that crossed wires is marked unhealthy")
+	failedRequest(t, a)
 	assert.True(t, b.IsOnline())
 }
 
@@ -753,7 +775,7 @@ func TestResponseIDMismatch_Coalesced(t *testing.T) {
 		assert.JSONEq(t, `"0x0"`, string(res.Result), "the balance comes from the provider that answered this request")
 		assert.Equal(t, "1", res.GetID())
 	}
-	assert.False(t, a.IsOnline())
+	failedRequest(t, a)
 }
 
 // TestResponseIDMismatch_Batch: a batch answer that answers one request twice
@@ -774,7 +796,7 @@ func TestResponseIDMismatch_Batch(t *testing.T) {
 		assert.JSONEq(t, `"0x41"`, string(res.GetResponseByID("1").Result))
 		assert.JSONEq(t, `"1"`, string(res.GetResponseByID("2").Result))
 	}
-	assert.False(t, a.IsOnline())
+	failedRequest(t, a)
 }
 
 // TestResponseIDNullError_Accepted: JSON-RPC lets an error answer have a null

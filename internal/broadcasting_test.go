@@ -119,16 +119,13 @@ func TestBroadcast_AllReject(t *testing.T) {
 }
 
 // TestBroadcast_WrongHash: a provider answering with another transaction's
-// hash is lying or broken. Its answer is never used, and it's taken out of
-// rotation.
+// hash is lying or broken. Its answer is never used.
 func TestBroadcast_WrongHash(t *testing.T) {
 	liar := newRecordingUpstream(t, sendRaw("0x"+strings.Repeat("ab", 32)))
 	honest := newSlowUpstream(t, sendRaw(txHash), 50*time.Millisecond)
 	ep := broadcastEndpoint(liar, honest)
 
 	assertResult(t, doRPC(ep, sendRawTxReq), `"`+txHash+`"`)
-	assert.False(t, ep.Providers[0].IsOnline())
-	assert.True(t, ep.Providers[1].IsOnline())
 }
 
 // TestBroadcast_NoneAccepts: with no provider accepting or rejecting the

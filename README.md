@@ -15,7 +15,7 @@ flowchart LR
     HA -. "fails over on error, rate-limit (429 / -32005), or block-lag" .-> P2
 ```
 
-Providers are tried in priority order; an unhealthy one is taken out of rotation and re-checked in the background until it recovers.
+Providers are tried in priority order: a request that fails on one goes to the next. Only a failed healthcheck takes a provider out of rotation, and it's re-checked in the background until it recovers. A provider that fails a request is healthchecked right away, so one that's down doesn't stay in rotation until its next check, while a request that fails everywhere can't take the providers away from everyone else.
 
 A WebSocket connection stays with the provider it was opened to. If that provider has been out of rotation for 30 seconds and another provider with a WebSocket URL is healthy, haprovider closes the connection with code 1012 (service restart) so the client reconnects to a healthy one. It does the same once the primary provider has been back for 5 minutes, to move clients back to it.
 
@@ -158,8 +158,8 @@ sends every transaction to every healthy provider of the endpoint at once:
   the others still get the transaction, in the background.
 - **The hash is checked.** haprovider computes each transaction's hash itself. A
   provider answering with another one is lying or broken: its answer is never
-  used, and it's taken out of rotation. Solana transactions in a newer format
-  (v1) are still broadcast, but the answer is taken without checking it.
+  used. Solana transactions in a newer format (v1) are still broadcast, but the
+  answer is taken without checking it.
 - **A rejection comes from the first provider.** If no provider accepts the
   transaction (e.g. insufficient funds, nonce too low), the client gets the error
   of the first provider, in priority order, that rejected it. A rejection is

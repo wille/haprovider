@@ -105,9 +105,17 @@ func readUntilClose(c *websocket.Conn) ([][]byte, error) {
 	}
 }
 
-func offline(t *testing.T, p *core.Provider) {
-	assert.Eventually(t, func() bool { return !p.IsOnline() }, time.Second, 10*time.Millisecond,
-		"provider %s should be marked offline", p.Name)
+// failedRequest asserts that p failed a request: it's still online, since only
+// a healthcheck takes a provider offline, and its healthcheck is to run now.
+func failedRequest(t *testing.T, p *core.Provider) {
+	t.Helper()
+	select {
+	case <-p.CheckRequested():
+	case <-time.After(time.Second):
+		t.Errorf("no healthcheck of %s requested", p.Name)
+	}
+	assert.True(t, p.IsOnline(), "only a healthcheck takes a provider offline")
+	assert.True(t, p.GetNextCheckTime().IsZero(), "nothing may put off the healthcheck")
 }
 
 // TestIncomingWebsocketHandler_Success: a client request is proxied to the
@@ -129,42 +137,28 @@ func TestIncomingWebsocketHandler_Success(t *testing.T) {
 	assert.True(t, p.IsOnline())
 }
 
-// TestIncomingWebsocketHandler_RPCRateLimit: an in-band -32005 from the upstream
-// marks the provider offline + rate-limited and closes the connection with
-// CloseServiceRestart.
-func TestIncomingWebsocketHandler_RPCRateLimit(t *testing.T) {
-	p := wsProvider(t, "p", map[string]any{
-		"eth_blockNumber": rpctest.RPCError{Code: -32005, Message: "rate limit exceeded"},
-	}, http.StatusSwitchingProtocols)
-	ep := wsEndpoint(t, p)
+// TestIncomingWebsocketHandler_ProviderError: an in-band error that may mean the
+// provider is down is forwarded to the client, and the connection stays open:
+// it's up to the provider's healthcheck.
+func TestIncomingWebsocketHandler_ProviderError(t *testing.T) {
+	for name, code := range map[string]int{"rate limit": -32005, "internal error": -32603} {
+		t.Run(name, func(t *testing.T) {
+			methods := healthyWSMethods()
+			methods["eth_getLogs"] = rpctest.RPCError{Code: code, Message: "boom"}
+			p := wsProvider(t, "p", methods, http.StatusSwitchingProtocols)
+			c, _ := dial(t, proxyURL(t, wsEndpoint(t, p)))
 
-	c, _ := dial(t, proxyURL(t, ep))
-	sendRPC(t, c, "1", "eth_blockNumber")
+			sendRPC(t, c, "1", "eth_getLogs")
+			res := readRPC(t, c)
+			assert.Equal(t, "1", res.GetID())
+			got, _ := res.GetError()
+			assert.Equal(t, code, got)
+			failedRequest(t, p)
 
-	_, err := readUntilClose(c)
-	assert.True(t, websocket.IsCloseError(err, websocket.CloseServiceRestart), "got: %v", err)
-
-	offline(t, p)
-	assert.Eventually(t, func() bool { return !p.GetNextCheckTime().IsZero() }, time.Second, 10*time.Millisecond,
-		"a rate-limit window should be set")
-}
-
-// TestIncomingWebsocketHandler_InternalError: an in-band -32603 marks the
-// provider offline (no rate-limit window) and closes the client connection.
-func TestIncomingWebsocketHandler_InternalError(t *testing.T) {
-	p := wsProvider(t, "p", map[string]any{
-		"eth_blockNumber": rpctest.RPCError{Code: -32603, Message: "boom"},
-	}, http.StatusSwitchingProtocols)
-	ep := wsEndpoint(t, p)
-
-	c, _ := dial(t, proxyURL(t, ep))
-	sendRPC(t, c, "1", "eth_blockNumber")
-
-	_, err := readUntilClose(c)
-	assert.True(t, websocket.IsCloseError(err, websocket.CloseServiceRestart), "got: %v", err)
-
-	offline(t, p)
-	assert.True(t, p.GetNextCheckTime().IsZero(), "internal error must not set a rate-limit window")
+			sendRPC(t, c, "2", "eth_blockNumber")
+			assert.Equal(t, "0x10", resultString(t, readRPC(t, c)))
+		})
+	}
 }
 
 // TestIncomingWebsocketHandler_MethodNotSupported: an in-band "method not
@@ -198,8 +192,7 @@ func TestIncomingWebsocketHandler_MethodNotSupported(t *testing.T) {
 // handshake, the proxy fails over to the next healthy provider and serves the
 // client through it.
 func TestIncomingWebsocketHandler_DialFailover(t *testing.T) {
-	// The first provider rejects the handshake with a 429, so the proxy should
-	// fail over to the second (healthy) provider and rate-limit the first.
+	// The first provider rejects the handshake with a 429.
 	bad := wsProvider(t, "bad", healthyWSMethods(), http.StatusTooManyRequests)
 	good := wsProvider(t, "good", healthyWSMethods(), http.StatusSwitchingProtocols)
 	ep := wsEndpoint(t, bad, good)
@@ -211,9 +204,9 @@ func TestIncomingWebsocketHandler_DialFailover(t *testing.T) {
 	res := readRPC(t, c)
 	assert.Equal(t, "0x10", resultString(t, res))
 
-	offline(t, bad)
-	assert.False(t, bad.GetNextCheckTime().IsZero(), "a 429 handshake should set a rate-limit window")
-	assert.True(t, good.IsOnline())
+	failedRequest(t, bad)
+	assert.WithinDuration(t, time.Now(), bad.LastWsFailure(), time.Minute)
+	assert.True(t, good.LastWsFailure().IsZero())
 }
 
 // TestIncomingWebsocketHandler_NoProviders: with no usable providers the
@@ -229,26 +222,17 @@ func TestIncomingWebsocketHandler_NoProviders(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 }
 
-// TestIncomingWebsocketHandler_DialRateLimitWindow: a 429 on the WebSocket dial
-// handshake records a rate-limit window honoring the upstream's Retry-After.
-func TestIncomingWebsocketHandler_DialRateLimitWindow(t *testing.T) {
-	// The mock sends Retry-After: 5 alongside the 429 handshake.
+// TestIncomingWebsocketHandler_DialFailed: when the only provider rejects the
+// handshake, so does haprovider.
+func TestIncomingWebsocketHandler_DialFailed(t *testing.T) {
 	p := wsProvider(t, "p", healthyWSMethods(), http.StatusTooManyRequests)
 	ep := wsEndpoint(t, p)
 
-	// The only provider is rate-limited, so the dial is rejected with 503.
 	_, resp, err := websocket.DefaultDialer.Dial(proxyURL(t, ep), nil)
 	assert.ErrorIs(t, err, websocket.ErrBadHandshake)
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
-
-	offline(t, p)
-
-	// The Retry-After: 5 header must be honored (~now+5s), not the 30s default.
-	rl := p.GetNextCheckTime()
-	assert.False(t, rl.IsZero(), "a rate-limit window should be set")
-	assert.True(t, rl.After(time.Now().Add(3*time.Second)), "should honor Retry-After ~5s")
-	assert.True(t, rl.Before(time.Now().Add(8*time.Second)), "should not fall back to the 30s default")
+	failedRequest(t, p)
 }
 
 // TestIncomingWebsocketHandler_BatchSplit: a batch request is split into
