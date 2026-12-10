@@ -100,3 +100,18 @@ func TestEmptyBatchRequest(t *testing.T) {
 		}
 	}
 }
+
+// A null in a batch decodes to a nil pointer: it's refused rather than left for
+// whoever handles the batch to dereference.
+func TestBatchNullEntry(t *testing.T) {
+	for _, body := range []string{`[null]`, `[{"jsonrpc":"2.0","id":1,"method":"eth_chainId"},null]`} {
+		if _, err := DecodeBatchRequest([]byte(body)); !errors.Is(err, errNullEntry) {
+			t.Errorf("request %s: err = %v", body, err)
+		}
+	}
+	for _, body := range []string{`[null]`, `[{"jsonrpc":"2.0","id":1,"result":"0x1"},null]`} {
+		if _, err := DecodeBatchResponse([]byte(body)); !errors.Is(err, errNullEntry) {
+			t.Errorf("response %s: err = %v", body, err)
+		}
+	}
+}

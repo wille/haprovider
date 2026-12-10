@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"time"
 
 	servertiming "github.com/mitchellh/go-server-timing"
@@ -133,6 +134,21 @@ func (p *WebSocketProxy) logClose(level slog.Level, msg string, err error) {
 	p.log.Log(context.Background(), level, msg, attrs...)
 }
 
+// closeOnPanic turns a panic in a pump into a closed connection. Nothing
+// recovers a panic on a goroutine of our own, so it would otherwise take down
+// the whole process, and everyone else's requests with it. Deferred by both
+// pumps.
+func (proxy *WebSocketProxy) closeOnPanic() {
+	if p := recover(); p != nil {
+		proxy.log.Error("panic in websocket connection", "panic", p, "stack", string(debug.Stack()))
+		proxy.Close(fmt.Errorf("panic: %v", p))
+		proxy.ClientConn.Close(websocket.CloseInternalServerErr, nil)
+		proxy.ProviderConn.Close(websocket.CloseGoingAway, nil)
+	}
+}
+
+// DialProvider connects to provider. It's up to the caller to start the
+// provider pump, once there's a client connection for it to write to.
 func (proxy *WebSocketProxy) DialProvider(endpoint *core.Endpoint, provider *core.Provider) error {
 	u, _ := url.Parse(provider.Ws)
 
@@ -176,11 +192,7 @@ func (proxy *WebSocketProxy) DialProvider(endpoint *core.Endpoint, provider *cor
 	proxy.ProviderConn = providerClient
 	proxy.provider = provider
 
-	// Tag the logger with the chosen provider before starting the pump goroutine
-	// that reads proxy.log; mutating it afterwards would race with the pump.
 	proxy.log = proxy.log.With("provider", provider.Name)
-
-	go proxy.pumpProvider(proxy.ProviderConn)
 
 	return nil
 }
@@ -249,6 +261,8 @@ func trackPending(pending map[string]string, req *rpc.Request) {
 }
 
 func (proxy *WebSocketProxy) pumpProvider(providerClient *Client) {
+	defer proxy.closeOnPanic()
+
 	// pending maps an in-flight request id to its method, so a "method not
 	// supported" error response (which carries no method) can be attributed to the
 	// method that caused it. Owned solely by this goroutine — both request-send and
@@ -341,6 +355,8 @@ func (proxy *WebSocketProxy) pumpProvider(providerClient *Client) {
 }
 
 func (proxy *WebSocketProxy) pumpClient(client *Client) {
+	defer proxy.closeOnPanic()
+
 	for {
 		select {
 		case <-client.ctx.Done():
@@ -559,6 +575,11 @@ func IncomingWebsocketHandler(ctx context.Context, endpoint *core.Endpoint, w ht
 	ws.SetReadLimit(rpc.MaxRequestBodySize)
 
 	proxy.ClientConn = NewClient(ws)
+
+	// Both pumps write to both connections, so neither starts before both are
+	// set: a provider may send something (e.g. an error) as soon as we connect,
+	// before the client's connection is upgraded.
+	go proxy.pumpProvider(proxy.ProviderConn)
 	go proxy.pumpClient(proxy.ClientConn)
 
 	proxy.log.Info("ws open", "client_version", provider.ClientVersion(), "request_time", time.Since(start).Round(time.Millisecond).String())

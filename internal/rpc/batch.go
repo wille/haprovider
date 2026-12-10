@@ -4,10 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // ErrEmptyBatch is returned when decoding an empty batch request ("[]").
 var ErrEmptyBatch = errors.New("empty batch")
+
+// errNullEntry is returned when decoding a batch with a null in it: it decodes
+// to a nil pointer, which nothing that handles a batch expects.
+var errNullEntry = errors.New("null entry in batch")
 
 // MaxBatchSize is the maximum number of requests allowed in a single batch.
 const MaxBatchSize = 100
@@ -40,6 +45,9 @@ func (r *BatchResponse) UnmarshalJSON(b []byte) error {
 		err := json.Unmarshal(b, &res)
 		if err != nil {
 			return err
+		}
+		if slices.Contains(res, nil) {
+			return errNullEntry
 		}
 		r.Responses = res
 		r.IsBatch = true
@@ -109,6 +117,9 @@ func (r *BatchRequest) UnmarshalJSON(b []byte) error {
 		// JSON-RPC 2.0 defines it as an Invalid Request.
 		if len(req) == 0 {
 			return ErrEmptyBatch
+		}
+		if slices.Contains(req, nil) {
+			return errNullEntry
 		}
 		r.Requests = req
 		r.IsBatch = true

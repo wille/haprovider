@@ -1,6 +1,8 @@
 package ws
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -524,4 +526,85 @@ func TestIncomingWebsocketHandler_AllowedMethods(t *testing.T) {
 	res := readRPC(t, c)
 	assert.Equal(t, "1", res.GetID())
 	assert.False(t, res.IsError(), "allowed method must reach the provider")
+}
+
+// TestIncomingWebsocketHandler_NullBatchEntry: a batch with a null in it is a
+// bad request like any other: it's dropped, and the connection stays usable.
+func TestIncomingWebsocketHandler_NullBatchEntry(t *testing.T) {
+	ep := wsEndpoint(t, wsProvider(t, "p", healthyWSMethods(), http.StatusSwitchingProtocols))
+
+	c, _ := dial(t, proxyURL(t, ep))
+	require.NoError(t, c.WriteMessage(websocket.TextMessage, []byte(`[null]`)))
+
+	sendRPC(t, c, "1", "eth_blockNumber")
+	assert.Equal(t, "0x10", resultString(t, readRPC(t, c)))
+}
+
+// talkativeProvider is a WebSocket upstream that sends msg as soon as it's
+// connected to, without being asked anything.
+func talkativeProvider(t *testing.T, msg string) *core.Provider {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(msg))
+		_, _, _ = conn.ReadMessage()
+	}))
+	t.Cleanup(srv.Close)
+	return &core.Provider{Name: "talkative", Ws: wsScheme(srv.URL)}
+}
+
+// TestIncomingWebsocketHandler_ProviderSpeaksFirst: what a provider sends
+// before the client is connected waits until it is.
+func TestIncomingWebsocketHandler_ProviderSpeaksFirst(t *testing.T) {
+	t.Run("bad data", func(t *testing.T) {
+		ep := wsEndpoint(t, talkativeProvider(t, "not json"))
+
+		// No client yet: nothing may act on it.
+		proxy, cancel := newTestProxy(ep)
+		defer cancel(nil)
+		require.NoError(t, proxy.DialProvider(ep, ep.Providers[0]))
+		time.Sleep(50 * time.Millisecond)
+		proxy.ProviderConn.Close(websocket.CloseGoingAway, nil)
+
+		c, _ := dial(t, proxyURL(t, ep))
+		_, err := readUntilClose(c)
+		var netErr interface{ Timeout() bool }
+		require.Error(t, err)
+		assert.False(t, errors.As(err, &netErr) && netErr.Timeout(), "the connection should be closed, got: %v", err)
+	})
+
+	t.Run("notification", func(t *testing.T) {
+		ep := wsEndpoint(t, talkativeProvider(t, `{"jsonrpc":"2.0","method":"hello","params":[1]}`))
+		c, _ := dial(t, proxyURL(t, ep))
+		_, msg, err := c.ReadMessage()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"jsonrpc":"2.0","method":"hello","params":[1]}`, string(msg))
+	})
+}
+
+// TestCloseOnPanic: a panic in a pump closes that connection, both ways, and
+// goes no further.
+func TestCloseOnPanic(t *testing.T) {
+	ep := wsEndpoint(t, wsProvider(t, "p", healthyWSMethods(), http.StatusSwitchingProtocols))
+	proxy, cancel := newTestProxy(ep)
+	defer cancel(nil)
+	require.NoError(t, proxy.DialProvider(ep, ep.Providers[0]))
+
+	client, _ := dial(t, ep.Providers[0].Ws)
+	proxy.ClientConn = NewClient(client)
+
+	assert.NotPanics(t, func() {
+		defer proxy.closeOnPanic()
+		panic("boom")
+	})
+	for _, ctx := range []context.Context{proxy.ctx, proxy.ClientConn.ctx, proxy.ProviderConn.ctx} {
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("not closed")
+		}
+	}
 }
