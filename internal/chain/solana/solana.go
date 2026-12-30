@@ -330,8 +330,17 @@ func (c *Chain) Broadcaster(method string) *broadcast.Spec {
 	return nil
 }
 
+// The longest encoded transactions Solana nodes accept (MAX_BASE58_SIZE and
+// MAX_BASE64_SIZE in Agave's rpc.rs): 1232 bytes in base58, and 4096 bytes, the
+// size of a v1 transaction, in base64.
+const (
+	maxBase58TransactionSize = 1683
+	maxBase64TransactionSize = 5464
+)
+
 // transactionSignature returns the id of the transaction a sendTransaction
-// call submits: its first signature, in base58.
+// call submits: its first signature, in base58. A transaction longer than nodes
+// accept is not decoded.
 //
 // Only legacy and v0 transactions are read. They start with the number of
 // signatures (a compact-u16, below 128 in any transaction that fits in a
@@ -365,8 +374,14 @@ func transactionSignature(params json.RawMessage) (string, error) {
 	var err error
 	switch encoding {
 	case "base64":
+		if len(encoded) > maxBase64TransactionSize {
+			return "", fmt.Errorf("transaction too large: %d characters of base64", len(encoded))
+		}
 		raw, err = base64.StdEncoding.DecodeString(encoded)
 	case "base58":
+		if len(encoded) > maxBase58TransactionSize {
+			return "", fmt.Errorf("transaction too large: %d characters of base58", len(encoded))
+		}
 		raw, err = base58Decode(encoded)
 	default:
 		return "", fmt.Errorf("unknown transaction encoding %q", encoding)
