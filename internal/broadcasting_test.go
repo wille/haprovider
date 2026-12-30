@@ -218,15 +218,23 @@ func TestBroadcast_Solana(t *testing.T) {
 	}
 }
 
-// TestBroadcast_UnreadFormat: a transaction in a format we don't read (here a
-// Solana v1 transaction) is still broadcast, and the answer taken as given.
-func TestBroadcast_UnreadFormat(t *testing.T) {
-	tx := base64.StdEncoding.EncodeToString(append([]byte{0x81, 1, 0, 0}, make([]byte, 64)...))
-	ep, us := solanaBroadcastEndpoint(t, "someSignature")
+// TestBroadcast_Unread: a transaction we don't read (here a Solana v1
+// transaction, and one longer than Solana accepts) is still broadcast, and the
+// answer taken as given.
+func TestBroadcast_Unread(t *testing.T) {
+	for name, raw := range map[string][]byte{
+		"v1":        append([]byte{0x81, 1, 0, 0}, make([]byte, 64)...),
+		"too large": append([]byte{1}, make([]byte, 5000)...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			tx := base64.StdEncoding.EncodeToString(raw)
+			ep, us := solanaBroadcastEndpoint(t, "someSignature")
 
-	w := doRPC(ep, `{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["`+tx+`",{"encoding":"base64"}]}`)
-	assertResult(t, w, `"someSignature"`)
-	for _, u := range us {
-		assert.Eventually(t, func() bool { return len(u.Methods()) == 1 }, 2*time.Second, 10*time.Millisecond)
+			w := doRPC(ep, `{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["`+tx+`",{"encoding":"base64"}]}`)
+			assertResult(t, w, `"someSignature"`)
+			for _, u := range us {
+				assert.Eventually(t, func() bool { return len(u.Methods()) == 1 }, 2*time.Second, 10*time.Millisecond)
+			}
+		})
 	}
 }

@@ -1,9 +1,11 @@
 package solana
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -47,6 +49,45 @@ func TestTransactionSignature_V1(t *testing.T) {
 	b, _ := json.Marshal([]any{v1Tx, map[string]string{"encoding": "base64"}})
 	if sig, err := transactionSignature(b); err == nil {
 		t.Errorf("transactionSignature = %s, want an error for a v1 transaction", sig)
+	}
+}
+
+// TestTransactionSignature_Size: the longest transactions Solana nodes accept
+// are read, and longer ones aren't decoded.
+func TestTransactionSignature_Size(t *testing.T) {
+	// The largest number that fits in 1232 bytes has the longest base58 encoding.
+	if got := len(base58Encode(bytes.Repeat([]byte{0xff}, 1232))); got != maxBase58TransactionSize {
+		t.Errorf("1232 bytes are up to %d characters of base58, want maxBase58TransactionSize = %d", got, maxBase58TransactionSize)
+	}
+
+	// A transaction of size bytes, with one signature.
+	tx := func(size int) []byte {
+		return append([]byte{1}, bytes.Repeat([]byte{0xff}, size-1)...)
+	}
+	want := base58Encode(bytes.Repeat([]byte{0xff}, 64))
+
+	for _, tc := range []struct {
+		name, encoding, encoded string
+		tooLarge                bool
+	}{
+		{"largest in base58", "base58", base58Encode(tx(1232)), false},
+		{"too large in base58", "base58", base58Encode(tx(1234)), true},
+		{"largest in base64", "base64", base64.StdEncoding.EncodeToString(tx(4096)), false},
+		{"too large in base64", "base64", base64.StdEncoding.EncodeToString(tx(4099)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := json.Marshal([]any{tc.encoded, map[string]string{"encoding": tc.encoding}})
+			got, err := transactionSignature(b)
+			if tc.tooLarge {
+				if err == nil || !strings.Contains(err.Error(), "too large") {
+					t.Errorf("%d characters: got %q, %v; want a too large error", len(tc.encoded), got, err)
+				}
+				return
+			}
+			if err != nil || got != want {
+				t.Errorf("%d characters: got %q, %v; want %q", len(tc.encoded), got, err, want)
+			}
+		})
 	}
 }
 
