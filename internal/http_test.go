@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	servertiming "github.com/mitchellh/go-server-timing"
 	"github.com/stretchr/testify/assert"
@@ -350,6 +351,19 @@ func failedRequest(t *testing.T, p *core.Provider) {
 	}
 }
 
+// pausedFor asserts that a rate limit paused p for d: it's still online, and
+// isn't healthchecked over it.
+func pausedFor(t *testing.T, p *core.Provider, d time.Duration) {
+	t.Helper()
+	assert.True(t, p.IsOnline(), "only a healthcheck takes a provider offline")
+	assert.InDelta(t, d.Seconds(), time.Until(p.PausedUntil()).Seconds(), 1)
+	select {
+	case <-p.CheckRequested():
+		t.Errorf("healthcheck of %s requested", p.Name)
+	default:
+	}
+}
+
 // TestPaymentRequired_FailsOver: an HTTP 402 (quota exhausted) fails over.
 func TestPaymentRequired_FailsOver(t *testing.T) {
 	srvA := rawStatusProvider(t, http.StatusPaymentRequired, "quota exceeded")
@@ -367,7 +381,7 @@ func TestPaymentRequired_FailsOver(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "b", w.Header().Get("X-Provider"))
-	failedRequest(t, a)
+	pausedFor(t, a, core.DefaultRateLimitBackoff)
 }
 
 // TestIncomingHttpRpcHandler_RPCRateLimit: a 200 response carrying an in-band
@@ -382,7 +396,7 @@ func TestIncomingHttpRpcHandler_RPCRateLimit(t *testing.T) {
 
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	assert.Contains(t, w.Body.String(), "no providers available")
-	failedRequest(t, p)
+	pausedFor(t, p, core.DefaultRateLimitPause)
 }
 
 // TestIncomingHttpRpcHandler_InternalError: an in-band -32603 fails over → 503
@@ -683,7 +697,10 @@ func TestHTTPAPI_PaymentRequiredFailsOver(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "b", w.Header().Get("X-Provider"))
-	failedRequest(t, ps[0])
+	pausedFor(t, ps[0], core.DefaultRateLimitBackoff)
+
+	// The next request goes to the other provider first.
+	assert.Equal(t, ps[1], endpoint.InOrder()[0])
 }
 
 // TestRedirect_FailsOver: a provider that redirects is a failing provider: the

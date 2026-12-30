@@ -94,6 +94,12 @@ func TestHandleError(t *testing.T) {
 		t.Errorf("code -32005: expected *rpc.ErrorRateLimited, got %v", err)
 	}
 
+	// The same code for a request that asks for too much.
+	var tooMuch *rpc.ErrorTryNextProvider
+	if err := c.HandleError(-32005, "query returned more than 10000 results"); !errors.As(err, &tooMuch) {
+		t.Errorf("code -32005 for too many results: expected *rpc.ErrorTryNextProvider, got %v", err)
+	}
+
 	// Provider-unhealthy: internal (-32603) and network (-32011) errors.
 	for _, code := range []int{-32603, -32011} {
 		if err := c.HandleError(code, "boom"); err == nil {

@@ -183,10 +183,11 @@ func methodsWithoutProvider(endpoint *core.Endpoint, req *rpc.BatchRequest) []st
 
 // forwardWithFailover runs the provider failover loop for req and returns the
 // first successful response and the provider that produced it. It records
-// per-request metrics, and has a provider that fails healthchecked (it's only
-// taken offline by that, see core.Provider.RequestFailed). It returns ctx.Err() if the context is cancelled mid-flight, or errNoProvidersAvailable
-// when no provider could serve the request. Providers in skip are not tried
-// (used to cross-check a result with a provider that hasn't given one).
+// per-request metrics, and has a provider that fails healthchecked, or paused if
+// it's rate limiting us (see core.Provider.RequestFailed). It returns ctx.Err()
+// if the context is cancelled mid-flight, or errNoProvidersAvailable when no
+// provider could serve the request. Providers in skip are not tried (used to
+// cross-check a result with a provider that hasn't given one).
 func forwardWithFailover(ctx context.Context, endpoint *core.Endpoint, req *rpc.BatchRequest, timing *servertiming.Header, log *slog.Logger, skip ...*core.Provider) (*forwardResult, error) {
 	// Set when at least one provider skipped or rejected a requested method as
 	// unsupported, so exhaustion can report "no provider for method X" instead of
@@ -203,8 +204,8 @@ func forwardWithFailover(ctx context.Context, endpoint *core.Endpoint, req *rpc.
 	var lastTryNext *forwardResult
 
 NextProvider:
-	for _, provider := range endpoint.Providers {
-		if !provider.IsOnline() || slices.Contains(skip, provider) {
+	for _, provider := range endpoint.InOrder() {
+		if slices.Contains(skip, provider) {
 			continue
 		}
 
@@ -622,11 +623,7 @@ func IncomingHTTPAPIHandler(ctx context.Context, endpoint *core.Endpoint, path s
 	var lastServerError *httpx.Response
 	var lastServerErrorProvider *core.Provider
 
-	for _, provider := range endpoint.Providers {
-		if !provider.IsOnline() {
-			continue
-		}
-
+	for _, provider := range endpoint.InOrder() {
 		t := strings.TrimSuffix(provider.Http, "/jsonrpc")
 
 		target := t + "/" + upstreamPath

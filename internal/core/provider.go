@@ -13,9 +13,14 @@ import (
 	"github.com/wille/haprovider/internal/rpc"
 )
 
-// DefaultRateLimitBackoff is used when a provider rate limits us without
-// telling us for how long.
+// DefaultRateLimitBackoff is how long a provider that rate limits a healthcheck,
+// or whose quota is used up, is left alone when it doesn't say for how long.
 const DefaultRateLimitBackoff = 30 * time.Second
+
+// DefaultRateLimitPause is how long a provider that rate limits a request is
+// paused when it doesn't say for how long. Short, as the usual limit is a number
+// of requests per second.
+const DefaultRateLimitPause = 5 * time.Second
 const DefaultNodeVersionRetention = time.Hour
 const DefaultConnectionTimeout = 10 * time.Second
 
@@ -75,6 +80,10 @@ type Provider struct {
 	// lastWsFailure is when a WebSocket connection to the provider last failed
 	// to open.
 	lastWsFailure time.Time
+
+	// pausedUntil is until when the provider is only used if no other can be,
+	// because it rate limited a request (see pause).
+	pausedUntil time.Time
 
 	m sync.Mutex
 
@@ -150,10 +159,19 @@ func (p *Provider) MarkUnhealthy(err error) {
 // take the provider away from all the others. It has the provider's healthcheck
 // run now instead of at the next interval, which takes it offline if it really
 // is down.
+//
+// A rate limit pauses the provider instead: it isn't down, and a healthcheck
+// now would likely be rate limited too.
 func (p *Provider) RequestFailed(err error) {
 	// Already offline: a request that was in flight when it went. The
 	// healthcheck is on it.
 	if !p.IsOnline() {
+		return
+	}
+
+	var rl *rpc.ErrorRateLimited
+	if errors.As(err, &rl) {
+		p.pause(rl)
 		return
 	}
 
@@ -163,6 +181,34 @@ func (p *Provider) RequestFailed(err error) {
 	case p.checks() <- struct{}{}:
 	default: // one is already on its way
 	}
+}
+
+// pause has requests go to the endpoint's other providers for as long as the
+// provider asked (see Endpoint.InOrder).
+func (p *Provider) pause(rl *rpc.ErrorRateLimited) {
+	d := rl.RetryAfter
+	if d <= 0 {
+		d = DefaultRateLimitPause
+	}
+
+	p.m.Lock()
+	defer p.m.Unlock()
+
+	now := time.Now()
+	if !now.Before(p.pausedUntil) {
+		p.Logger().Warn("provider rate limited a request, pausing it", "error", rl, "pause", d.String())
+	}
+	if until := now.Add(d); until.After(p.pausedUntil) {
+		p.pausedUntil = until
+	}
+}
+
+// PausedUntil returns until when the provider is, or was last, paused by a rate
+// limit, or the zero time if it hasn't been since it came online.
+func (p *Provider) PausedUntil() time.Time {
+	p.m.Lock()
+	defer p.m.Unlock()
+	return p.pausedUntil
 }
 
 // CheckRequested returns a channel that receives when a failed request wants
@@ -211,6 +257,7 @@ func (p *Provider) MarkHealthy(took time.Duration) {
 	p.lastStateChange = time.Now()
 	p.attempt = 0
 	p.RateLimitedUntil = time.Time{}
+	p.pausedUntil = time.Time{}
 
 	metrics.RecordProviderHealth(p.Endpoint.Name, p.Name, true)
 	// Just came online; the healthcheck loop refreshes the growing value.
@@ -260,35 +307,25 @@ func (p *Provider) SupportsMethod(method string) bool {
 	return false
 }
 
-// HandleTooManyRequests returns the rate limit error for a 429 response, with
-// how long the provider wants us to back off. A healthcheck that fails with it
-// takes the provider offline for that long (see MarkUnhealthy).
-func (p *Provider) HandleTooManyRequests(req *http.Response) error {
-	var retryAfter time.Duration
-	receivedDuration := false
-
-	if req != nil {
-		header := req.Header.Get("Retry-After")
-
-		if sec, err := strconv.Atoi(header); err == nil && sec > 0 {
-			retryAfter = time.Duration(sec) * time.Second
-			receivedDuration = true
-		} else {
-			retryAfter = DefaultRateLimitBackoff
-		}
-	} else {
-		// We have no request, we probably received a rate limit message over the websocket
-		// which contains no details on how long we're actually rate limited for.
-		retryAfter = DefaultRateLimitBackoff
+// HandleTooManyRequests returns the rate limit error for a 429 or 402 response,
+// with how long the provider wants us to back off, if it said. A request that
+// fails with it pauses the provider (see RequestFailed), and a healthcheck that
+// does takes it offline (see MarkUnhealthy).
+func (p *Provider) HandleTooManyRequests(res *http.Response) error {
+	err := &rpc.ErrorRateLimited{Message: "too many requests"}
+	if res == nil {
+		return err
 	}
 
-	// Return a typed rate-limit error so callers (e.g. httpx.SendRPCBatchRequest)
-	// can tell a backoff apart from other upstream failures.
-	msg := "too many requests"
-	if receivedDuration {
-		msg = fmt.Sprintf("retry after %s", retryAfter.Round(time.Millisecond))
+	if sec, convErr := strconv.Atoi(res.Header.Get("Retry-After")); convErr == nil && sec > 0 {
+		err.RetryAfter = time.Duration(sec) * time.Second
+		err.Message = fmt.Sprintf("retry after %s", err.RetryAfter)
+	} else if res.StatusCode == http.StatusPaymentRequired {
+		// The quota is used up, which doesn't pass in a few seconds.
+		err.RetryAfter = DefaultRateLimitBackoff
+		err.Message = "quota used up"
 	}
-	return &rpc.ErrorRateLimited{Message: msg, RetryAfter: retryAfter}
+	return err
 }
 
 func (p *Provider) IsOnline() bool {

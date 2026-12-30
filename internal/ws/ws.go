@@ -70,12 +70,14 @@ func leaveUnhealthyProvider(endpoint *core.Endpoint, provider *core.Provider) bo
 }
 
 // returnToPrimary reports whether a connection to provider should be closed so
-// its client reconnects to primary: primary has been online, and taken every
-// WebSocket connection, for longer than PrimaryProviderAliveThreshold.
+// its client reconnects to primary: primary has been online, taken every
+// WebSocket connection and not rate limited us, for longer than
+// PrimaryProviderAliveThreshold.
 func returnToPrimary(primary, provider *core.Provider) bool {
 	return provider != primary && primary.Ws != "" && primary.IsOnline() &&
 		time.Since(primary.GetLastStateChange()) > PrimaryProviderAliveThreshold &&
-		time.Since(primary.LastWsFailure()) > PrimaryProviderAliveThreshold
+		time.Since(primary.LastWsFailure()) > PrimaryProviderAliveThreshold &&
+		time.Since(primary.PausedUntil()) > PrimaryProviderAliveThreshold
 }
 
 var ErrNoProvidersAvailable = errors.New("no providers available")
@@ -345,7 +347,8 @@ func (proxy *WebSocketProxy) pumpProvider(providerClient *Client) {
 					} else {
 						// The provider may be down. If it is, its healthcheck takes it
 						// out of rotation and the connection is closed then (see
-						// leaveUnhealthyProvider); until then, keep it.
+						// leaveUnhealthyProvider); until then, or if it's only rate
+						// limiting us, keep it.
 						proxy.provider.RequestFailed(err)
 					}
 				} else {
@@ -446,12 +449,8 @@ func (proxy *WebSocketProxy) pumpClient(client *Client) {
 
 // DialAnyProvider dials any provider and returns a WebSocketProxy
 func (proxy *WebSocketProxy) DialAnyProvider(e *core.Endpoint, timing *servertiming.Header) (*core.Provider, error) {
-	for _, p := range e.Providers {
+	for _, p := range e.InOrder() {
 		if p.Ws == "" {
-			continue
-		}
-
-		if !p.IsOnline() {
 			continue
 		}
 

@@ -10,6 +10,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/wille/haprovider/internal/core"
+	"github.com/wille/haprovider/internal/rpc"
 )
 
 // fastHealthChecks makes connections check their provider every few
@@ -127,7 +128,8 @@ func TestIncomingWebsocketHandler_ProviderUnhealthyNoAlternative(t *testing.T) {
 }
 
 // TestReturnToPrimary: clients go back to the primary provider once it has been
-// online, and taken every WebSocket connection, for a while. One whose
+// online, taken every WebSocket connection and not rate limited us, for a while.
+// One whose
 // WebSocket is down but that passes its healthchecks must not get them back
 // only to fail them again, over and over.
 func TestReturnToPrimary(t *testing.T) {
@@ -146,6 +148,12 @@ func TestReturnToPrimary(t *testing.T) {
 
 	primary.WsFailed(errors.New("bad handshake"))
 	assert.False(t, returnToPrimary(primary, second), "primary just failed a connection")
+	time.Sleep(60 * time.Millisecond)
+	assert.True(t, returnToPrimary(primary, second))
+
+	primary.RequestFailed(&rpc.ErrorRateLimited{RetryAfter: 50 * time.Millisecond})
+	time.Sleep(60 * time.Millisecond)
+	assert.False(t, returnToPrimary(primary, second), "primary was paused until just now")
 	time.Sleep(60 * time.Millisecond)
 	assert.True(t, returnToPrimary(primary, second))
 

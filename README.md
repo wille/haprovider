@@ -17,6 +17,8 @@ flowchart LR
 
 Providers are tried in priority order: a request that fails on one goes to the next. Only a failed healthcheck takes a provider out of rotation, and it's re-checked in the background until it recovers. A provider that fails a request is healthchecked right away, so one that's down doesn't stay in rotation until its next check, while a request that fails everywhere can't take the providers away from everyone else.
 
+A provider that rate limits a request is paused instead: for as long as its `Retry-After` says, or else 5 seconds (30 when its quota is used up, HTTP 402), requests go to the other providers. A paused provider is still used when no other can serve a request or give a second opinion, and still gets every transaction. One that rate limits its healthcheck goes offline, for as long as it asks or else 30 seconds.
+
 A WebSocket connection stays with the provider it was opened to. If that provider has been out of rotation for 30 seconds and another provider with a WebSocket URL is healthy, haprovider closes the connection with code 1012 (service restart) so the client reconnects to a healthy one. It does the same once the primary provider has been back for 5 minutes, to move clients back to it.
 
 ### Reasons for using haprovider
@@ -45,7 +47,7 @@ A WebSocket connection stays with the provider it was opened to. If that provide
 - **Automatic Failover**: Handles request failures and forwards to the next available node or node provider
 - **Traffic Observability**: Monitor and analyze your RPC traffic patterns
 - **Request Validation**: Validates requests and responses to detect errors
-- **Rate Limit Handling**: Detects rate limits and retries once the provider is available again
+- **Rate Limit Handling**: Pauses a provider that rate limits a request and uses the others meanwhile
 - **Request Coalescing**: Collapses identical concurrent read requests into a single upstream call and fans the response back to every client
 - **Response Verification**: Optionally cross-checks balances, contract reads and the chain height against a second provider, so one provider can't get a wrong answer through
 - **Transaction Broadcasting**: Optionally sends every transaction to all providers at once and checks the hash each answers with, so one provider dropping a transaction can't hold it up

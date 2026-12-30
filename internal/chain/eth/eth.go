@@ -39,8 +39,10 @@ const (
 	codeResourceNotFound    = -32001
 	codeResourceUnavailable = -32002
 
-	// codeRateLimited is the JSON-RPC error code returned when a provider is rate limiting us.
-	codeRateLimited = -32005
+	// codeLimitExceeded is EIP-1474's "limit exceeded". Providers use it both when
+	// they're rate limiting us and for a request asking for too much (see
+	// LimitExceeded).
+	codeLimitExceeded = -32005
 
 	// codeInternalError is the standard JSON-RPC internal error code.
 	codeInternalError = -32603
@@ -77,14 +79,38 @@ func isDataUnavailable(message string) bool {
 	return false
 }
 
+// tooMuchHints are substrings of a -32005 message when the request itself asks
+// for too much, typically a log query, e.g. Infura's "query returned more than
+// 10000 results. Try with this block range [...]".
+var tooMuchHints = []string{
+	"query returned more than",
+	"too many results",
+	"block range",
+	"response size",
+}
+
+// LimitExceeded classifies a -32005 error by its message. A request that asks
+// for too much gets an ErrorTryNextProvider: another provider may have a higher
+// limit, and the provider isn't rate limiting us. Anything else is a rate limit.
+// Shared by the Ethereum and Tron chains.
+func LimitExceeded(message string) error {
+	m := strings.ToLower(message)
+	for _, hint := range tooMuchHints {
+		if strings.Contains(m, hint) {
+			return &rpc.ErrorTryNextProvider{Message: message}
+		}
+	}
+	return &rpc.ErrorRateLimited{Message: message}
+}
+
 type Ethereum struct{}
 
 func (c *Ethereum) HandleError(code int, message string) error {
 	switch code {
 	case codeMethodNotFound, codeMethodNotSupported, codeMethodNotSupportedEVM, codeTracesBlocked, codeTracesNotAllowed:
 		return &rpc.MethodNotSupportedError{Code: code, Message: message}
-	case codeRateLimited:
-		return &rpc.ErrorRateLimited{Message: message}
+	case codeLimitExceeded:
+		return LimitExceeded(message)
 	case codeInternalError:
 		return fmt.Errorf("internal error: %s", message)
 	case codeNetworkError:

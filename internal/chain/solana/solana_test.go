@@ -82,10 +82,10 @@ func TestHandleError(t *testing.T) {
 		}
 	}
 
-	// Node unhealthy / behind -> rate limited.
+	// Node unhealthy / behind -> generic error, not the rate limit it is on EVM.
 	var rl *rpc.ErrorRateLimited
-	if err := c.HandleError(-32005, "behind"); !errors.As(err, &rl) {
-		t.Errorf("code -32005: expected *rpc.ErrorRateLimited, got %v", err)
+	if err := c.HandleError(-32005, "behind"); err == nil || errors.As(err, &rl) {
+		t.Errorf("code -32005: expected a generic error, got %v", err)
 	}
 
 	// Internal error -> generic error (marks unhealthy).

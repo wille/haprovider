@@ -29,7 +29,7 @@ type Chain struct{}
 func (c *Chain) HandleError(code int, message string) error {
 	switch code {
 	case -32005:
-		return &rpc.ErrorRateLimited{Message: message}
+		return eth.LimitExceeded(message)
 	case -32002, -32603:
 		return fmt.Errorf("internal error: %s", message)
 	}

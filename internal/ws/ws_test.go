@@ -118,6 +118,19 @@ func failedRequest(t *testing.T, p *core.Provider) {
 	assert.True(t, p.GetNextCheckTime().IsZero(), "nothing may put off the healthcheck")
 }
 
+// pausedFor asserts that a rate limit paused p for d: it's still online, and
+// isn't healthchecked over it.
+func pausedFor(t *testing.T, p *core.Provider, d time.Duration) {
+	t.Helper()
+	assert.True(t, p.IsOnline(), "only a healthcheck takes a provider offline")
+	assert.InDelta(t, d.Seconds(), time.Until(p.PausedUntil()).Seconds(), 1)
+	select {
+	case <-p.CheckRequested():
+		t.Errorf("healthcheck of %s requested", p.Name)
+	default:
+	}
+}
+
 // TestIncomingWebsocketHandler_Success: a client request is proxied to the
 // upstream and the response (with the echoed id) comes back; the provider stays
 // online and X-Provider is set on the handshake response.
@@ -153,7 +166,11 @@ func TestIncomingWebsocketHandler_ProviderError(t *testing.T) {
 			assert.Equal(t, "1", res.GetID())
 			got, _ := res.GetError()
 			assert.Equal(t, code, got)
-			failedRequest(t, p)
+			if name == "rate limit" {
+				pausedFor(t, p, core.DefaultRateLimitPause)
+			} else {
+				failedRequest(t, p)
+			}
 
 			sendRPC(t, c, "2", "eth_blockNumber")
 			assert.Equal(t, "0x10", resultString(t, readRPC(t, c)))
@@ -204,9 +221,16 @@ func TestIncomingWebsocketHandler_DialFailover(t *testing.T) {
 	res := readRPC(t, c)
 	assert.Equal(t, "0x10", resultString(t, res))
 
-	failedRequest(t, bad)
+	pausedFor(t, bad, core.DefaultRateLimitPause)
 	assert.WithinDuration(t, time.Now(), bad.LastWsFailure(), time.Minute)
 	assert.True(t, good.LastWsFailure().IsZero())
+
+	// While it's paused, connections go straight to the other.
+	assert.Equal(t, []*core.Provider{good, bad}, ep.InOrder())
+	failed := bad.LastWsFailure()
+	_, resp = dial(t, proxyURL(t, ep))
+	assert.Equal(t, "good", resp.Header.Get("X-Provider"))
+	assert.Equal(t, failed, bad.LastWsFailure(), "bad was tried again")
 }
 
 // TestIncomingWebsocketHandler_NoProviders: with no usable providers the
@@ -232,7 +256,7 @@ func TestIncomingWebsocketHandler_DialFailed(t *testing.T) {
 	assert.ErrorIs(t, err, websocket.ErrBadHandshake)
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
-	failedRequest(t, p)
+	pausedFor(t, p, core.DefaultRateLimitPause)
 }
 
 // TestIncomingWebsocketHandler_BatchSplit: a batch request is split into

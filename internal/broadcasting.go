@@ -157,6 +157,8 @@ func broadcastTxs(ctx context.Context, endpoint *core.Endpoint, req *rpc.BatchRe
 	}
 	sub := subBatch(req, indices)
 
+	// Including those paused by a rate limit: they may still take it, and one
+	// request each is little next to a transaction that isn't broadcast.
 	var providers []*core.Provider
 	for _, p := range endpoint.Providers {
 		if p.IsOnline() && supportsAllMethods(p, sub) {

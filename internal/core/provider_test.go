@@ -96,11 +96,11 @@ func TestRateLimitWithRetryAfter(t *testing.T) {
 	w := proxyHTTP(provider, ethBlockReq)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 
-	// That didn't take it offline, or put off its healthcheck...
+	// That didn't take it offline, only paused it...
 	p := provider.Providers[0]
-	failedRequest(t, p)
+	pausedFor(t, p, 5*time.Second)
 
-	// ...which is rate limited too, and does.
+	// ...but its healthcheck being rate limited too does.
 	p.MarkUnhealthy(healthcheck.Run(context.Background(), p))
 	assert.False(t, p.IsOnline())
 
@@ -122,6 +122,68 @@ func failedRequest(t *testing.T, p *core.Provider) {
 	default:
 		t.Errorf("no healthcheck of %s requested", p.Name)
 	}
+}
+
+// pausedFor asserts that a rate limit paused p for d: it's still online, and
+// isn't healthchecked over it.
+func pausedFor(t *testing.T, p *core.Provider, d time.Duration) {
+	t.Helper()
+	assert.True(t, p.IsOnline(), "only a healthcheck takes a provider offline")
+	assert.InDelta(t, d.Seconds(), time.Until(p.PausedUntil()).Seconds(), 1)
+	select {
+	case <-p.CheckRequested():
+		t.Errorf("healthcheck of %s requested", p.Name)
+	default:
+	}
+}
+
+// TestRequestFailed_RateLimit: a rate limit pauses the provider for as long as
+// it asks, and a shorter one meanwhile doesn't cut that short.
+func TestRequestFailed_RateLimit(t *testing.T) {
+	p := rlProvider()
+	p.RequestFailed(&rpc.ErrorRateLimited{})
+	assert.True(t, p.PausedUntil().IsZero(), "already offline")
+
+	p.MarkHealthy(0)
+	p.RequestFailed(&rpc.ErrorRateLimited{})
+	pausedFor(t, p, core.DefaultRateLimitPause)
+	p.RequestFailed(&rpc.ErrorRateLimited{RetryAfter: time.Minute})
+	pausedFor(t, p, time.Minute)
+	p.RequestFailed(&rpc.ErrorRateLimited{})
+	pausedFor(t, p, time.Minute)
+
+	// Having been offline and passed a healthcheck since, it's usable again.
+	p.MarkUnhealthy(assert.AnError)
+	p.MarkHealthy(0)
+	assert.True(t, p.PausedUntil().IsZero())
+}
+
+// TestInOrder: online providers by priority, but paused ones last, until their
+// pause is over.
+func TestInOrder(t *testing.T) {
+	ep := &core.Endpoint{Name: "test"}
+	for _, name := range []string{"a", "b", "c", "offline"} {
+		p := &core.Provider{Name: name, Endpoint: ep}
+		if name != "offline" {
+			p.MarkHealthy(0)
+		}
+		ep.Providers = append(ep.Providers, p)
+	}
+	order := func() (names []string) {
+		for _, p := range ep.InOrder() {
+			names = append(names, p.Name)
+		}
+		return names
+	}
+	assert.Equal(t, []string{"a", "b", "c"}, order())
+
+	ep.Providers[1].RequestFailed(&rpc.ErrorRateLimited{RetryAfter: time.Minute})
+	assert.Equal(t, []string{"a", "c", "b"}, order())
+
+	ep.Providers[0].RequestFailed(&rpc.ErrorRateLimited{RetryAfter: 50 * time.Millisecond})
+	assert.Equal(t, []string{"c", "a", "b"}, order(), "paused providers keep their priority")
+	time.Sleep(60 * time.Millisecond)
+	assert.Equal(t, []string{"a", "c", "b"}, order())
 }
 
 // TestRequestFailed: failed requests ask for one healthcheck between them, and
@@ -272,27 +334,44 @@ func TestHandleTooManyRequests_RetryAfter(t *testing.T) {
 	assert.Equal(t, 5*time.Second, retryAfter(t, p.HandleTooManyRequests(resp)))
 }
 
-// TestHandleTooManyRequests_NoRetryAfter falls back to the default backoff.
+// TestHandleTooManyRequests_NoRetryAfter: how long is left to what was rate
+// limited, a request or a healthcheck.
 func TestHandleTooManyRequests_NoRetryAfter(t *testing.T) {
 	p := rlProvider()
 	err := p.HandleTooManyRequests(&http.Response{Header: http.Header{}})
-	assert.Equal(t, core.DefaultRateLimitBackoff, retryAfter(t, err))
+	assert.Zero(t, retryAfter(t, err))
+
+	p.MarkHealthy(0)
+	p.RequestFailed(err)
+	pausedFor(t, p, core.DefaultRateLimitPause)
+	p.MarkUnhealthy(err)
+	assert.InDelta(t, core.DefaultRateLimitBackoff.Seconds(), time.Until(p.GetNextCheckTime()).Seconds(), 1)
 }
 
-// TestHandleTooManyRequests_InvalidRetryAfter falls back to the default backoff.
+// TestHandleTooManyRequests_PaymentRequired: a used up quota gets the longer
+// backoff, unless the provider says for how long.
+func TestHandleTooManyRequests_PaymentRequired(t *testing.T) {
+	p := rlProvider()
+	resp := &http.Response{StatusCode: http.StatusPaymentRequired, Header: http.Header{}}
+	assert.Equal(t, core.DefaultRateLimitBackoff, retryAfter(t, p.HandleTooManyRequests(resp)))
+	resp.Header.Set("Retry-After", "5")
+	assert.Equal(t, 5*time.Second, retryAfter(t, p.HandleTooManyRequests(resp)))
+}
+
+// TestHandleTooManyRequests_InvalidRetryAfter is like none.
 func TestHandleTooManyRequests_InvalidRetryAfter(t *testing.T) {
 	p := rlProvider()
 
 	resp := &http.Response{Header: http.Header{}}
 	resp.Header.Set("Retry-After", "not-a-number")
-	assert.Equal(t, core.DefaultRateLimitBackoff, retryAfter(t, p.HandleTooManyRequests(resp)))
+	assert.Zero(t, retryAfter(t, p.HandleTooManyRequests(resp)))
 }
 
 // TestHandleTooManyRequests_NilResponse covers the in-band/websocket case where
 // there's no HTTP response to read a Retry-After from.
 func TestHandleTooManyRequests_NilResponse(t *testing.T) {
 	p := rlProvider()
-	assert.Equal(t, core.DefaultRateLimitBackoff, retryAfter(t, p.HandleTooManyRequests(nil)))
+	assert.Zero(t, retryAfter(t, p.HandleTooManyRequests(nil)))
 }
 
 // TestProviderLifecycle covers the online/offline transitions and attempt counter.
@@ -355,7 +434,7 @@ func TestRateLimit429Failover(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "healthy", w.Header().Get("X-Provider"))
 
-	failedRequest(t, endpoint.Providers[0])
+	pausedFor(t, endpoint.Providers[0], 5*time.Second)
 }
 
 // TestProviderConcurrentAccess hammers the provider state mutators and readers
