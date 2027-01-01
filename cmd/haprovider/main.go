@@ -198,7 +198,7 @@ func main() {
 	} else {
 		// Human-friendly colored console output. Colors are disabled automatically
 		// when stdout isn't a terminal (e.g. piped to a file or log collector).
-		slog.SetDefault(slog.New(tint.NewHandler(os.Stdout, &tint.Options{
+		slog.SetDefault(slog.New(tint.NewTextHandler(os.Stdout, &tint.Options{
 			Level:       level,
 			TimeFormat:  time.TimeOnly,
 			NoColor:     !term.IsTerminal(int(os.Stdout.Fd())),
