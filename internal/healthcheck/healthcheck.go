@@ -178,14 +178,38 @@ func medians(heights []uint64) (lower, upper uint64) {
 	return heights[(len(heights)-1)/2], heights[len(heights)/2]
 }
 
+// minCheckInterval is the least time between two healthchecks of a provider, so
+// one that fails every request isn't healthchecked for each of them. A var so
+// tests can shorten it.
+var minCheckInterval = 5 * time.Second
+
+// Worker healthchecks p forever: every defaultHealthcheckInterval, and early
+// when p fails a request. The first is due after defaultHealthcheckInterval.
 func Worker(p *core.Provider, defaultHealthcheckInterval time.Duration) {
+	next := defaultHealthcheckInterval
 	for {
+		waitForCheck(p, next)
+
 		if until := p.GetNextCheckTime(); !until.IsZero() && time.Now().Before(until) {
 			p.Logger().Debug("rate limited", "until", time.Until(until).Round(time.Millisecond).String())
 			time.Sleep(time.Until(until))
 		}
 
-		time.Sleep(runOnce(p, defaultHealthcheckInterval))
+		next = runOnce(p, defaultHealthcheckInterval)
+	}
+}
+
+// waitForCheck returns when p's next healthcheck is due: d after the last one,
+// or minCheckInterval after it once p has failed a request.
+func waitForCheck(p *core.Provider, d time.Duration) {
+	start := time.Now()
+	due := time.NewTimer(d)
+	defer due.Stop()
+
+	select {
+	case <-due.C:
+	case <-p.CheckRequested():
+		time.Sleep(min(d, minCheckInterval) - time.Since(start))
 	}
 }
 

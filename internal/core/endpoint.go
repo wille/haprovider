@@ -125,6 +125,25 @@ func (e *Endpoint) GetChainID() string {
 	return e.ChainID
 }
 
+// InOrder returns the online providers in the order to try them for a request:
+// by priority, but with those paused by a rate limit last. They're only tried
+// once every other provider has failed, or for a second opinion no other can
+// give: a request that may be refused beats one that fails.
+func (e *Endpoint) InOrder() []*Provider {
+	now := time.Now()
+	var ready, paused []*Provider
+	for _, p := range e.Providers {
+		switch {
+		case !p.IsOnline():
+		case now.Before(p.PausedUntil()):
+			paused = append(paused, p)
+		default:
+			ready = append(ready, p)
+		}
+	}
+	return append(ready, paused...)
+}
+
 // Logger returns a structured logger tagged with the endpoint name.
 func (e *Endpoint) Logger() *slog.Logger {
 	return slog.With("endpoint", e.Name)

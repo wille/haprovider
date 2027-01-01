@@ -33,7 +33,7 @@ func (e *StatusError) Error() string {
 
 // RedirectError is returned when an upstream answers with a redirect, which
 // is never followed (see client). It's a provider failure: the request fails
-// over and the provider is marked unhealthy.
+// over.
 type RedirectError struct {
 	Code int
 
@@ -98,8 +98,8 @@ var client = &http.Client{
 		// transport transparently retries a pooled connection that died before
 		// we wrote anything, but once the request is on the wire a server-side
 		// close surfaces as an EOF it won't retry, since a POST is only
-		// replayable with an Idempotency-Key header. That EOF makes the failover
-		// loop mark an otherwise healthy provider unhealthy.
+		// replayable with an Idempotency-Key header. That EOF makes the request
+		// fail over from an otherwise healthy provider.
 		IdleConnTimeout: 60 * time.Second,
 
 		// The per-request context (Provider.GetTimeout()) already bounds the
@@ -299,9 +299,7 @@ func SendRPCBatchRequest(ctx context.Context, p *core.Provider, req *rpc.BatchRe
 		// HTTP status — is the source of truth. Return it as an in-band response so
 		// the failover loop classifies it by code: client errors (invalid params,
 		// parse error) go back to the client, unsupported methods trigger
-		// skip-not-lose, and only genuine server errors mark the provider unhealthy.
-		// This stops a single malformed request from marking every provider
-		// unhealthy just because a provider wrapped its error in a non-2xx status.
+		// skip-not-lose, and only genuine server errors fail over.
 		if response, decErr := rpc.DecodeBatchResponse(b); decErr == nil && responseHasError(response) {
 			return response, nil
 		}
@@ -320,7 +318,7 @@ func SendRPCBatchRequest(ctx context.Context, p *core.Provider, req *rpc.BatchRe
 
 	response, err := rpc.DecodeBatchResponse(b)
 	if err != nil {
-		return nil, fmt.Errorf("bad response: %w, raw: %s", err, string(b))
+		return nil, fmt.Errorf("bad response: %w, raw: %s", err, rpc.FormatRawBody(string(b)))
 	}
 
 	return response, nil

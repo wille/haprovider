@@ -122,8 +122,8 @@ func checksFor(endpoint *core.Endpoint, req *rpc.BatchRequest) []check {
 // firstProvider returns the provider forwardWithFailover tries first for req,
 // or nil if there is none.
 func firstProvider(endpoint *core.Endpoint, req *rpc.BatchRequest) *core.Provider {
-	for _, p := range endpoint.Providers {
-		if p.IsOnline() && supportsAllMethods(p, req) {
+	for _, p := range endpoint.InOrder() {
+		if supportsAllMethods(p, req) {
 			return p
 		}
 	}

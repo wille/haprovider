@@ -2,9 +2,11 @@ package tron
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/wille/haprovider/internal/core"
+	"github.com/wille/haprovider/internal/rpc"
 	"github.com/wille/haprovider/internal/rpctest"
 )
 
@@ -36,5 +38,19 @@ func TestHealthcheck(t *testing.T) {
 	}
 	if info.BlockHeight != 256 {
 		t.Errorf("BlockHeight = %d, want 256", info.BlockHeight)
+	}
+}
+
+// TestHandleError_LimitExceeded: java-tron answers -32005 for a query with too
+// many results too, which isn't a rate limit.
+func TestHandleError_LimitExceeded(t *testing.T) {
+	c := &Chain{}
+	var rl *rpc.ErrorRateLimited
+	if err := c.HandleError(-32005, "slow down"); !errors.As(err, &rl) {
+		t.Errorf("expected *rpc.ErrorRateLimited, got %v", err)
+	}
+	var tooMuch *rpc.ErrorTryNextProvider
+	if err := c.HandleError(-32005, "query returned more than 10000 results"); !errors.As(err, &tooMuch) {
+		t.Errorf("expected *rpc.ErrorTryNextProvider, got %v", err)
 	}
 }

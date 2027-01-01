@@ -179,9 +179,10 @@ func (c *Chain) HandleError(code int, message string) error {
 	// Standard JSON-RPC "Method not found": the node doesn't implement/enable it.
 	case -32601:
 		return &rpc.MethodNotSupportedError{Code: code, Message: message}
-	// Node is unhealthy / behind by slots.
+	// Node is unhealthy / behind by slots, unlike on EVM chains, where it's a
+	// rate limit.
 	case -32005:
-		return &rpc.ErrorRateLimited{Message: message}
+		return fmt.Errorf("node is unhealthy: %s", message)
 	// Standard JSON-RPC internal error.
 	case -32603:
 		return fmt.Errorf("internal error: %s", message)

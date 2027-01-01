@@ -2,6 +2,7 @@ package internal
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -58,8 +59,8 @@ func setUnverifiedWarnInterval(t *testing.T, d time.Duration) {
 // endpoint, counting the ones since the last.
 func TestUnverifiedWarning_Throttled(t *testing.T) {
 	logs := captureWarnings(t)
-	ep, us := verifyEndpoint(t, balance("0x1"), balance("0x1"))
-	us[1].Close()
+	ep, _ := verifyEndpoint(t, balance("0x1"), balance("0x1"))
+	ep.Providers[1].MarkUnhealthy(errors.New("down"))
 
 	for range 5 {
 		assertResult(t, doRPC(ep, getBalanceReq), `"0x1"`)

@@ -34,22 +34,21 @@ const (
 
 	// PrimaryProviderCheckInterval is the interval at which we check if the primary provider is back online.
 	PrimaryProviderCheckInterval = time.Minute
-
-	// PrimaryProviderAliveThreshold is the threshold for which we consider the primary provider alive
-	// and close connections to secondary providers so they can reconnect to the primary provider.
-	PrimaryProviderAliveThreshold = 5 * time.Minute
 )
 
 // Vars rather than consts so tests can shorten them.
 var (
+	// PrimaryProviderAliveThreshold is the threshold for which we consider the primary provider alive
+	// and close connections to secondary providers so they can reconnect to the primary provider.
+	PrimaryProviderAliveThreshold = 5 * time.Minute
+
 	// ProviderHealthCheckInterval is how often a connection checks whether its
 	// provider has been taken out of rotation.
 	ProviderHealthCheckInterval = 5 * time.Second
 
 	// UnhealthyProviderGracePeriod is how long a connection's provider must
 	// have been out of rotation before the connection is closed, so a provider
-	// marked unhealthy by one failed request (which the healthcheck usually
-	// clears within seconds) doesn't disconnect all its clients.
+	// that fails one healthcheck doesn't disconnect all its clients.
 	UnhealthyProviderGracePeriod = 30 * time.Second
 )
 
@@ -68,6 +67,17 @@ func leaveUnhealthyProvider(endpoint *core.Endpoint, provider *core.Provider) bo
 		}
 	}
 	return false
+}
+
+// returnToPrimary reports whether a connection to provider should be closed so
+// its client reconnects to primary: primary has been online, taken every
+// WebSocket connection and not rate limited us, for longer than
+// PrimaryProviderAliveThreshold.
+func returnToPrimary(primary, provider *core.Provider) bool {
+	return provider != primary && primary.Ws != "" && primary.IsOnline() &&
+		time.Since(primary.GetLastStateChange()) > PrimaryProviderAliveThreshold &&
+		time.Since(primary.LastWsFailure()) > PrimaryProviderAliveThreshold &&
+		time.Since(primary.PausedUntil()) > PrimaryProviderAliveThreshold
 }
 
 var ErrNoProvidersAvailable = errors.New("no providers available")
@@ -335,12 +345,11 @@ func (proxy *WebSocketProxy) pumpProvider(providerClient *Client) {
 						// the client and keep the connection — don't mark it unhealthy.
 						proxy.log.Warn("provider cannot serve request", "method", method, "error_code", errorCode)
 					} else {
-						proxy.provider.MarkUnhealthy(err)
-						proxy.sendResponse(providerClient, rpcResponse)
-						proxy.Close(err)
-						proxy.ClientConn.Close(websocket.CloseServiceRestart, err)
-						proxy.ProviderConn.Close(websocket.CloseTryAgainLater, nil)
-						return
+						// The provider may be down. If it is, its healthcheck takes it
+						// out of rotation and the connection is closed then (see
+						// leaveUnhealthyProvider); until then, or if it's only rate
+						// limiting us, keep it.
+						proxy.provider.RequestFailed(err)
 					}
 				} else {
 					proxy.log.Debug("error response", "error_code", errorCode, "error_message", errorMessage, "raw_error", rpcResponse.Error)
@@ -440,12 +449,8 @@ func (proxy *WebSocketProxy) pumpClient(client *Client) {
 
 // DialAnyProvider dials any provider and returns a WebSocketProxy
 func (proxy *WebSocketProxy) DialAnyProvider(e *core.Endpoint, timing *servertiming.Header) (*core.Provider, error) {
-	for _, p := range e.Providers {
+	for _, p := range e.InOrder() {
 		if p.Ws == "" {
-			continue
-		}
-
-		if !p.IsOnline() {
 			continue
 		}
 
@@ -467,10 +472,7 @@ func (proxy *WebSocketProxy) DialAnyProvider(e *core.Endpoint, timing *servertim
 		}
 
 		if err != nil {
-			// In a high traffic environment, the provider might be taken offline by another concurrent request
-			if p.IsOnline() {
-				p.MarkUnhealthy(err)
-			}
+			p.WsFailed(err)
 			continue
 		}
 
@@ -606,9 +608,7 @@ func IncomingWebsocketHandler(ctx context.Context, endpoint *core.Endpoint, w ht
 
 		// Check if the primary provider is back online and close the connection so the client can reconnect
 		case <-t.C:
-			primaryProvider := endpoint.Providers[0]
-			// The primary provider has been online for more than 5 minutes
-			if provider != primaryProvider && primaryProvider.IsOnline() && time.Since(primaryProvider.GetLastStateChange()) > PrimaryProviderAliveThreshold {
+			if returnToPrimary(endpoint.Providers[0], provider) {
 				proxy.logClose(slog.LevelInfo, "primary provider is back online, closing connection", nil)
 				proxy.ClientConn.Close(websocket.CloseServiceRestart, fmt.Errorf("primary provider is back online"))
 				proxy.ProviderConn.Close(websocket.CloseGoingAway, nil)

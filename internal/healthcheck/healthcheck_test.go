@@ -456,3 +456,69 @@ func TestRun_Panic(t *testing.T) {
 	var nilCtx context.Context // context.WithTimeout panics on it
 	assert.ErrorContains(t, Run(nilCtx, p), "panic")
 }
+
+// TestRunOnce_RateLimited: a rate limited healthcheck takes the provider offline
+// for as long as it asks.
+func TestRunOnce_RateLimited(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+	ep := &core.Endpoint{Name: "test", Kind: core.KindEth}
+	p := &core.Provider{Name: "p", Http: srv.URL, Endpoint: ep}
+	p.MarkHealthy(0)
+
+	runOnce(p, 30*time.Second)
+	assert.False(t, p.IsOnline())
+	assert.InDelta(t, 5, time.Until(p.GetNextCheckTime()).Seconds(), 1)
+}
+
+// TestWorker_FailedRequest: a provider that fails a request is healthchecked
+// without waiting for the interval, so one that's down goes offline.
+func TestWorker_FailedRequest(t *testing.T) {
+	gap := minCheckInterval
+	t.Cleanup(func() { minCheckInterval = gap })
+	minCheckInterval = 0
+
+	p := &core.Provider{Name: "p", Http: "http://127.0.0.1:1", Endpoint: &core.Endpoint{Name: "test", Kind: core.KindEth}}
+	p.MarkHealthy(0)
+	go Worker(p, time.Hour)
+
+	time.Sleep(50 * time.Millisecond)
+	assert.True(t, p.IsOnline(), "the interval hasn't passed")
+
+	p.RequestFailed(assert.AnError)
+	assert.Eventually(t, func() bool { return !p.IsOnline() }, time.Second, 5*time.Millisecond)
+}
+
+// TestWaitForCheck: a failed request brings the next healthcheck forward, but
+// not to within minCheckInterval of the last.
+func TestWaitForCheck(t *testing.T) {
+	gap := minCheckInterval
+	t.Cleanup(func() { minCheckInterval = gap })
+	minCheckInterval = 100 * time.Millisecond
+
+	p := ethProvider(t, healthyEthMethods())
+	p.MarkHealthy(0)
+	wait := func(d time.Duration) time.Duration {
+		start := time.Now()
+		waitForCheck(p, d)
+		return time.Since(start)
+	}
+
+	assert.GreaterOrEqual(t, wait(20*time.Millisecond), 20*time.Millisecond)
+
+	p.RequestFailed(assert.AnError)
+	got := wait(time.Hour)
+	assert.GreaterOrEqual(t, got, 100*time.Millisecond)
+	assert.Less(t, got, 5*time.Second)
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		p.RequestFailed(assert.AnError)
+	}()
+	got = wait(time.Hour)
+	assert.GreaterOrEqual(t, got, 150*time.Millisecond)
+	assert.Less(t, got, 5*time.Second)
+}

@@ -183,10 +183,11 @@ func methodsWithoutProvider(endpoint *core.Endpoint, req *rpc.BatchRequest) []st
 
 // forwardWithFailover runs the provider failover loop for req and returns the
 // first successful response and the provider that produced it. It records
-// per-request metrics and marks providers unhealthy on failure. It returns
-// ctx.Err() if the context is cancelled mid-flight, or errNoProvidersAvailable
-// when no provider could serve the request. Providers in skip are not tried
-// (used to cross-check a result with a provider that hasn't given one).
+// per-request metrics, and has a provider that fails healthchecked, or paused if
+// it's rate limiting us (see core.Provider.RequestFailed). It returns ctx.Err()
+// if the context is cancelled mid-flight, or errNoProvidersAvailable when no
+// provider could serve the request. Providers in skip are not tried (used to
+// cross-check a result with a provider that hasn't given one).
 func forwardWithFailover(ctx context.Context, endpoint *core.Endpoint, req *rpc.BatchRequest, timing *servertiming.Header, log *slog.Logger, skip ...*core.Provider) (*forwardResult, error) {
 	// Set when at least one provider skipped or rejected a requested method as
 	// unsupported, so exhaustion can report "no provider for method X" instead of
@@ -203,8 +204,8 @@ func forwardWithFailover(ctx context.Context, endpoint *core.Endpoint, req *rpc.
 	var lastTryNext *forwardResult
 
 NextProvider:
-	for _, provider := range endpoint.Providers {
-		if !provider.IsOnline() || slices.Contains(skip, provider) {
+	for _, provider := range endpoint.InOrder() {
+		if slices.Contains(skip, provider) {
 			continue
 		}
 
@@ -254,10 +255,7 @@ NextProvider:
 				continue NextProvider
 			}
 
-			// In a high traffic environment, the provider might be taken offline by another concurrent request
-			if provider.IsOnline() {
-				provider.MarkUnhealthy(err)
-			}
+			provider.RequestFailed(err)
 
 			// Do not pass the failing method here as the whole request failed
 			metrics.RecordFailedRequest(endpoint.Name, provider.Name, "http", "")
@@ -274,7 +272,7 @@ NextProvider:
 		// broken (and would otherwise index out of range below).
 		if len(res.Responses) != len(req.Requests) {
 			reqLog.Error("response size mismatch", "request_size", len(req.Requests), "response_size", len(res.Responses))
-			provider.MarkUnhealthy(fmt.Errorf("response size mismatch: sent %d requests, got %d responses", len(req.Requests), len(res.Responses)))
+			provider.RequestFailed(fmt.Errorf("response size mismatch: sent %d requests, got %d responses", len(req.Requests), len(res.Responses)))
 			metrics.RecordFailedRequest(endpoint.Name, provider.Name, "http", "")
 			continue NextProvider
 		}
@@ -285,7 +283,7 @@ NextProvider:
 		// client's own id written over the provider's, which would hide it.
 		if err := rpc.CheckResponseIDs(req, res); err != nil {
 			reqLog.Error("response id mismatch", "error", err)
-			provider.MarkUnhealthy(fmt.Errorf("response id mismatch: %w", err))
+			provider.RequestFailed(fmt.Errorf("response id mismatch: %w", err))
 			metrics.RecordFailedRequest(endpoint.Name, provider.Name, "http", "")
 			continue NextProvider
 		}
@@ -342,7 +340,7 @@ NextProvider:
 					continue NextProvider
 				}
 
-				provider.MarkUnhealthy(herr)
+				provider.RequestFailed(herr)
 				continue NextProvider
 			}
 		}
@@ -625,11 +623,7 @@ func IncomingHTTPAPIHandler(ctx context.Context, endpoint *core.Endpoint, path s
 	var lastServerError *httpx.Response
 	var lastServerErrorProvider *core.Provider
 
-	for _, provider := range endpoint.Providers {
-		if !provider.IsOnline() {
-			continue
-		}
-
+	for _, provider := range endpoint.InOrder() {
 		t := strings.TrimSuffix(provider.Http, "/jsonrpc")
 
 		target := t + "/" + upstreamPath
@@ -652,10 +646,7 @@ func IncomingHTTPAPIHandler(ctx context.Context, endpoint *core.Endpoint, path s
 		}
 
 		if err != nil {
-			// In a high traffic environment, the provider might be taken offline by another concurrent request
-			if provider.IsOnline() {
-				provider.MarkUnhealthy(err)
-			}
+			provider.RequestFailed(err)
 			metrics.RecordFailedRequest(endpoint.Name, provider.Name, "http", path)
 			log.Error("error proxying request", "error", err)
 			continue
@@ -664,9 +655,7 @@ func IncomingHTTPAPIHandler(ctx context.Context, endpoint *core.Endpoint, path s
 		// A 5xx means the provider is broken, not that the request is bad: mark it
 		// unhealthy and fail over, keeping the response in case none can serve it.
 		if res.StatusCode >= 500 {
-			if provider.IsOnline() {
-				provider.MarkUnhealthy(&httpx.StatusError{Code: res.StatusCode})
-			}
+			provider.RequestFailed(&httpx.StatusError{Code: res.StatusCode})
 			metrics.RecordFailedRequest(endpoint.Name, provider.Name, "http", path)
 			log.Error("provider returned server error", "provider", provider.Name, "status", res.StatusCode)
 			lastServerError, lastServerErrorProvider = res, provider

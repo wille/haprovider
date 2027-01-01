@@ -144,8 +144,7 @@ func txsFor(endpoint *core.Endpoint, req *rpc.BatchRequest) []tx {
 // others). The client gets its answer as soon as each transaction has been
 // accepted by any provider; the other providers still get the transactions,
 // and their answers are recorded in the background. A provider answering with
-// another transaction's hash is lying or broken: its answer is never used, and
-// it's taken out of rotation.
+// another transaction's hash is lying or broken: its answer is never used.
 //
 // A transaction no provider accepts gets the error of the first provider, in
 // priority order, that rejected it (e.g. insufficient funds: a rejection is
@@ -158,6 +157,8 @@ func broadcastTxs(ctx context.Context, endpoint *core.Endpoint, req *rpc.BatchRe
 	}
 	sub := subBatch(req, indices)
 
+	// Including those paused by a rate limit: they may still take it, and one
+	// request each is little next to a transaction that isn't broadcast.
 	var providers []*core.Provider
 	for _, p := range endpoint.Providers {
 		if p.IsOnline() && supportsAllMethods(p, sub) {
@@ -255,14 +256,13 @@ func broadcastTxs(ctx context.Context, endpoint *core.Endpoint, req *rpc.BatchRe
 
 // recordBroadcast classifies a provider's answer to a broadcast transaction,
 // records it, and returns its outcome. A provider answering with another
-// transaction's hash is logged and taken out of rotation.
+// transaction's hash is logged.
 func recordBroadcast(endpoint *core.Endpoint, p *core.Provider, t tx, res *rpc.Response, log *slog.Logger) string {
 	outcome := classifyBroadcast(t, res)
 	metrics.RecordBroadcastResult(endpoint.Name, p.Name, t.method, outcome)
 
 	if outcome == metrics.BroadcastWrongHash {
 		log.Error("provider answered a transaction with another transaction's hash", "provider", p.Name, "method", t.method, "hash", t.hash, "answer", rpc.FormatRawBody(string(res.Result)))
-		p.MarkUnhealthy(fmt.Errorf("answered a transaction with another transaction's hash"))
 	}
 	return outcome
 }
