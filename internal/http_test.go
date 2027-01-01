@@ -504,6 +504,27 @@ func TestEmptyBatch_NotUnhealthy(t *testing.T) {
 	assert.True(t, b.IsOnline(), "provider b must stay online")
 }
 
+// TestBatchTooLarge: a batch over the limit is refused without asking a provider.
+func TestBatchTooLarge(t *testing.T) {
+	entry := `{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`
+	batch := func(n int) string { return "[" + strings.Repeat(entry+",", n-1) + entry + "]" }
+
+	up := newRecordingUpstream(t, map[string]any{"eth_chainId": "0x1"})
+	ep := &core.Endpoint{Name: "test", ChainID: "1", Kind: core.KindEth}
+	p := &core.Provider{Name: "p", Http: up.URL, Endpoint: ep}
+	p.MarkHealthy(0)
+	ep.Providers = []*core.Provider{p}
+
+	w := doRPC(ep, batch(rpc.MaxBatchSize+1))
+	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	assertRPCError(t, w, rpc.CodeInvalidRequest)
+	assert.Empty(t, up.Methods(), "the provider isn't asked")
+
+	w = doRPC(ep, batch(rpc.MaxBatchSize))
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Len(t, up.Methods(), rpc.MaxBatchSize)
+}
+
 // rawThenMockEndpoint builds an eth endpoint whose first provider "a" always
 // answers with the given raw body and whose second provider "b" is a normal mock.
 func rawThenMockEndpoint(t *testing.T, rawBody string, methodsB map[string]any) (*core.Endpoint, *core.Provider, *core.Provider) {

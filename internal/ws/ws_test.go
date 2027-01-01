@@ -548,6 +548,22 @@ func TestIncomingWebsocketHandler_NullBatchEntry(t *testing.T) {
 	assert.Equal(t, "0x10", resultString(t, readRPC(t, c)))
 }
 
+// TestIncomingWebsocketHandler_BatchTooLarge: a batch over the limit is a bad
+// request like any other, and none of it reaches the provider.
+func TestIncomingWebsocketHandler_BatchTooLarge(t *testing.T) {
+	ep := wsEndpoint(t, wsProvider(t, "p", healthyWSMethods(), http.StatusSwitchingProtocols))
+
+	c, _ := dial(t, proxyURL(t, ep))
+	entry := `{"jsonrpc":"2.0","id":"batch","method":"eth_blockNumber"}`
+	batch := "[" + strings.Repeat(entry+",", rpc.MaxBatchSize) + entry + "]"
+	require.NoError(t, c.WriteMessage(websocket.TextMessage, []byte(batch)))
+
+	sendRPC(t, c, "1", "eth_blockNumber")
+	res := readRPC(t, c)
+	assert.Equal(t, "1", res.GetID(), "the first answer is to the next request")
+	assert.Equal(t, "0x10", resultString(t, res))
+}
+
 // talkativeProvider is a WebSocket upstream that sends msg as soon as it's
 // connected to, without being asked anything.
 func talkativeProvider(t *testing.T, msg string) *core.Provider {

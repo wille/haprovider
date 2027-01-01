@@ -377,9 +377,6 @@ func (proxy *WebSocketProxy) pumpClient(client *Client) {
 			}
 
 			req, err := rpc.DecodeBatchRequest(message)
-			if err == nil && len(req.Requests) > rpc.MaxBatchSize {
-				err = fmt.Errorf("batch too large: %d > %d", len(req.Requests), rpc.MaxBatchSize)
-			}
 			if err != nil {
 				proxy.log.Debug("bad client request", "error", err, "msg", rpc.FormatRawBody(string(message)))
 

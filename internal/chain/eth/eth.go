@@ -214,8 +214,8 @@ func Verifier(method string, params json.RawMessage) verify.Func {
 // position pos of params, or "" if there is none there (an omitted block
 // defaults to latest; an EIP-1898 block object or a number names a block).
 func blockTag(params json.RawMessage, pos int) string {
-	var args []json.RawMessage
-	if err := json.Unmarshal(params, &args); err != nil || pos >= len(args) {
+	args, err := rpc.DecodeParams[json.RawMessage](params)
+	if err != nil || pos >= len(args) {
 		return ""
 	}
 	var tag string
@@ -444,8 +444,8 @@ func Broadcaster(method string) *broadcast.Spec {
 // eth_sendRawTransaction call submits: the keccak256 of its raw bytes, which
 // holds for legacy and typed (EIP-2718) transactions alike.
 func rawTransactionHash(params json.RawMessage) (string, error) {
-	var args []string
-	if err := json.Unmarshal(params, &args); err != nil || len(args) != 1 {
+	args, err := rpc.DecodeParams[string](params)
+	if err != nil || len(args) != 1 {
 		return "", fmt.Errorf("want one raw transaction")
 	}
 	digits, ok := strings.CutPrefix(args[0], "0x")
