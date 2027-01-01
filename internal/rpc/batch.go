@@ -14,7 +14,8 @@ var ErrEmptyBatch = errors.New("empty batch")
 // to a nil pointer, which nothing that handles a batch expects.
 var errNullEntry = errors.New("null entry in batch")
 
-// MaxBatchSize is the maximum number of requests allowed in a single batch.
+// MaxBatchSize is the maximum number of requests allowed in a single batch, and
+// so of responses in an answer to one.
 const MaxBatchSize = 100
 
 // MaxRequestBodySize is the maximum size in bytes of an incoming client request
@@ -41,8 +42,7 @@ func NewBatchResponse(res ...*Response) *BatchResponse {
 func (r *BatchResponse) UnmarshalJSON(b []byte) error {
 	switch b[0] {
 	case '[':
-		var res []*Response
-		err := json.Unmarshal(b, &res)
+		res, err := decodeArray[*Response](b, MaxBatchSize)
 		if err != nil {
 			return err
 		}
@@ -108,8 +108,7 @@ func NewBatchRequest(req ...*Request) *BatchRequest {
 func (r *BatchRequest) UnmarshalJSON(b []byte) error {
 	switch b[0] {
 	case '[':
-		var req []*Request
-		err := json.Unmarshal(b, &req)
+		req, err := decodeArray[*Request](b, MaxBatchSize)
 		if err != nil {
 			return err
 		}

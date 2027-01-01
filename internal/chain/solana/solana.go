@@ -114,8 +114,8 @@ func (c *Chain) Verifier(method string, params json.RawMessage) verify.Func {
 // commitment returns the commitment level a call's config object asks for,
 // or "" if none (the node's default).
 func commitment(params json.RawMessage) string {
-	var args []json.RawMessage
-	if err := json.Unmarshal(params, &args); err != nil {
+	args, err := rpc.DecodeParams[json.RawMessage](params)
+	if err != nil {
 		return ""
 	}
 	for _, arg := range args {
@@ -350,8 +350,8 @@ const (
 // with 0x81 and put their signatures at the end); those are not read, rather
 // than risk naming the wrong signature.
 func transactionSignature(params json.RawMessage) (string, error) {
-	var args []json.RawMessage
-	if err := json.Unmarshal(params, &args); err != nil || len(args) == 0 {
+	args, err := rpc.DecodeParams[json.RawMessage](params)
+	if err != nil || len(args) == 0 {
 		return "", fmt.Errorf("want an encoded transaction")
 	}
 
@@ -372,7 +372,6 @@ func transactionSignature(params json.RawMessage) (string, error) {
 	}
 
 	var raw []byte
-	var err error
 	switch encoding {
 	case "base64":
 		if len(encoded) > maxBase64TransactionSize {

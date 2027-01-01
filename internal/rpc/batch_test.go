@@ -3,6 +3,7 @@ package rpc
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -113,5 +114,44 @@ func TestBatchNullEntry(t *testing.T) {
 		if _, err := DecodeBatchResponse([]byte(body)); !errors.Is(err, errNullEntry) {
 			t.Errorf("response %s: err = %v", body, err)
 		}
+	}
+}
+
+// batchOf returns a batch of n copies of entry.
+func batchOf(n int, entry string) []byte {
+	return []byte("[" + strings.Repeat(entry+",", n-1) + entry + "]")
+}
+
+// Only the entries of the batch itself count towards MaxBatchSize, not what's
+// inside them.
+func TestBatchTooLarge(t *testing.T) {
+	entries := map[string]string{
+		"empty":             `{}`,
+		"request":           `{"jsonrpc":"2.0","id":1,"method":"m","params":["0x1","latest"]}`,
+		"response":          `{"jsonrpc":"2.0","id":1,"result":{"a":[1,2,[3,4]],"b":{}}}`,
+		"commas in string":  `{"jsonrpc":"2.0","id":1,"method":"a,b,c","result":",,,"}`,
+		"braces in string":  `{"jsonrpc":"2.0","id":1,"method":"]}[{","result":"}]"}`,
+		"quotes in string":  `{"jsonrpc":"2.0","id":1,"method":"\",]}","result":"\\\","}`,
+		"backslash at end":  `{"jsonrpc":"2.0","id":1,"method":"\\","result":"\\"}`,
+		"spaces and breaks": " {\n\"id\" : 1 ,\t\"method\":\"m\" } ",
+	}
+	for name, entry := range entries {
+		t.Run(name, func(t *testing.T) {
+			req, err := DecodeBatchRequest(batchOf(MaxBatchSize, entry))
+			if err != nil || len(req.Requests) != MaxBatchSize {
+				t.Errorf("request at the limit: err = %v", err)
+			}
+			if _, err := DecodeBatchRequest(batchOf(MaxBatchSize+1, entry)); !errors.Is(err, ErrTooManyEntries) {
+				t.Errorf("request over the limit: err = %v", err)
+			}
+
+			res, err := DecodeBatchResponse(batchOf(MaxBatchSize, entry))
+			if err != nil || len(res.Responses) != MaxBatchSize {
+				t.Errorf("response at the limit: err = %v", err)
+			}
+			if _, err := DecodeBatchResponse(batchOf(MaxBatchSize+1, entry)); !errors.Is(err, ErrTooManyEntries) {
+				t.Errorf("response over the limit: err = %v", err)
+			}
+		})
 	}
 }

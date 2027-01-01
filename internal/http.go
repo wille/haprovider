@@ -58,15 +58,14 @@ func IncomingHttpRpcHandler(ctx context.Context, endpoint *core.Endpoint, w http
 		writeRPCError(w, log, http.StatusBadRequest, rpc.CodeInvalidRequest, "empty batch")
 		return
 	}
+	if errors.Is(err, rpc.ErrTooManyEntries) {
+		log.Error("batch too large", "max", rpc.MaxBatchSize, "body_size", len(body))
+		writeRPCError(w, log, http.StatusRequestEntityTooLarge, rpc.CodeInvalidRequest, "batch too large")
+		return
+	}
 	if err != nil {
 		log.Error("http: bad request", "error", err, "body", rpc.FormatRawBody(string(body)))
 		writeRPCError(w, log, http.StatusBadRequest, rpc.CodeParseError, "bad request")
-		return
-	}
-
-	if len(req.Requests) > rpc.MaxBatchSize {
-		log.Error("batch too large", "batch_size", len(req.Requests), "max", rpc.MaxBatchSize)
-		writeRPCError(w, log, http.StatusRequestEntityTooLarge, rpc.CodeInvalidRequest, "batch too large")
 		return
 	}
 
